@@ -313,34 +313,28 @@ pub(crate) async fn cmd_pdf(
     }
 
     let mime: mime::Mime = "application/pdf".parse().expect("valid mime");
-    room.send_attachment(
-        file_name,
-        &mime,
-        pdf_bytes,
-        matrix_sdk::attachment::AttachmentConfig::new()
-            .mentions(Some(matrix_sdk::ruma::events::Mentions::new()))
-            .extra_content(answer_to.map(|a| relation_content(a.relation()))),
-    )
-    .await?;
+    let file = file_message(file_name, mime, pdf_bytes, answer_to.as_ref());
+    mxbot_common::send::post(room, &file, &mxbot_common::send::SendKey::fresh()).await?;
     Ok(None)
 }
 
-/// `m.relates_to` making a file the same kind of answer as a text reply
-/// (see `answer_relation` in `main`). Passed as extra content rather than an
-/// SDK `Reply`, which would first fetch the event answered, and lose the
-/// file if that fails. The SDK still encrypts the event and the upload in
-/// encrypted rooms.
-fn relation_content(
-    relation: Relation<
-        matrix_sdk::ruma::events::room::message::RoomMessageEventContentWithoutRelation,
-    >,
-) -> serde_json::Map<String, serde_json::Value> {
-    let mut content = RoomMessageEventContent::text_plain("");
-    content.relates_to = Some(relation);
-    let mut json = serde_json::to_value(content).expect("message content serializes");
-    let mut extra = serde_json::Map::new();
-    extra.insert("m.relates_to".into(), json["m.relates_to"].take());
-    extra
+/// A file, the same kind of answer as a text reply (see `answer_relation` in `main`) when
+/// `answer_to` is given; it pings nobody. The relation is set as it is, without first fetching
+/// the event answered (the file is not lost if that fails). Uploaded, and in encrypted rooms
+/// encrypted, by the port.
+fn file_message(
+    file_name: impl Into<String>,
+    mime: mime::Mime,
+    data: Vec<u8>,
+    answer_to: Option<&Answer>,
+) -> mxbot_common::format::Message {
+    let file = mxbot_common::format::Message::file(std::sync::Arc::new(
+        mxbot_common::media::Attachment::new(file_name, mime, data),
+    ));
+    match answer_to {
+        Some(answer) => answer.apply(file),
+        None => file,
+    }
 }
 
 // ── !ical [N] ─────────────────────────────────────────────────────────────────
@@ -394,14 +388,13 @@ pub(crate) async fn cmd_ical(
         crate::ical::render_ics(&snapshot, &person_id, ctx.config.web.me_url().as_deref())
     };
     let mime: mime::Mime = "text/calendar".parse().expect("valid mime");
-    room.send_attachment(
+    let file = file_message(
         format!("cleaning-dates-{weeks}-weeks.ics"),
-        &mime,
+        mime,
         ical_data.into_bytes(),
-        matrix_sdk::attachment::AttachmentConfig::new()
-            .mentions(Some(matrix_sdk::ruma::events::Mentions::new())),
-    )
-    .await?;
+        None,
+    );
+    mxbot_common::send::post(room, &file, &mxbot_common::send::SendKey::fresh()).await?;
     Ok(Some(format::mentionify(&no_cloud_calendar_yet(ctx))))
 }
 
@@ -420,30 +413,57 @@ pub(crate) fn no_cloud_calendar_yet(ctx: &BotContext) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use matrix_sdk::ruma::{events::relation::Reply, owned_event_id};
+    use matrix_sdk::ruma::owned_event_id;
 
     #[test]
     fn a_pdf_is_the_same_kind_of_answer_as_a_text_reply() {
-        let reply = relation_content(Relation::Reply(Reply::with_event_id(owned_event_id!(
-            "$command"
-        ))));
+        let pdf = |answer: Answer| {
+            let mime: mime::Mime = "application/pdf".parse().unwrap();
+            file_message("plan.pdf", mime, b"%PDF".to_vec(), Some(&answer)).to_json(None)
+        };
+        let reply = pdf(Answer::Reply(owned_event_id!("$command")));
         assert_eq!(
-            serde_json::Value::Object(reply),
-            serde_json::json!({ "m.relates_to": { "m.in_reply_to": { "event_id": "$command" } } })
+            reply["m.relates_to"],
+            serde_json::json!({ "m.in_reply_to": { "event_id": "$command" } })
         );
-        let thread = relation_content(Relation::Thread(
-            matrix_sdk::ruma::events::relation::Thread::reply(
-                owned_event_id!("$root"),
-                owned_event_id!("$command"),
-            ),
-        ));
+        let thread = pdf(Answer::InThread {
+            root: owned_event_id!("$root"),
+            to: owned_event_id!("$command"),
+        });
         assert_eq!(
-            serde_json::Value::Object(thread),
-            serde_json::json!({ "m.relates_to": {
+            thread["m.relates_to"],
+            serde_json::json!({
                 "rel_type": "m.thread",
                 "event_id": "$root",
                 "m.in_reply_to": { "event_id": "$command" },
-            }})
+            })
+        );
+    }
+
+    #[test]
+    fn the_pdf_and_the_calendar_file_are_pinned() {
+        let mime: mime::Mime = "application/pdf".parse().unwrap();
+        let pdf = file_message("cleaning-plan.pdf", mime, b"%PDF-1.7".to_vec(), None);
+        assert_eq!(
+            pdf.to_json(None),
+            serde_json::json!({
+                "msgtype": "m.file",
+                "body": "cleaning-plan.pdf",
+                "url": "mxc://localhost/unsent",
+                "info": { "mimetype": "application/pdf", "size": 8 },
+                "m.mentions": {},
+            })
+        );
+        let mime: mime::Mime = "text/calendar".parse().unwrap();
+        let ics = file_message(
+            "cleaning-dates-26-weeks.ics",
+            mime,
+            b"BEGIN:VCALENDAR".to_vec(),
+            None,
+        );
+        assert_eq!(
+            ics.to_json(None)["info"],
+            serde_json::json!({ "mimetype": "text/calendar", "size": 15 })
         );
     }
 }

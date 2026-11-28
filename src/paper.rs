@@ -268,19 +268,28 @@ fn unclear_note(page: &Page, unclear: &[Unclear], taken_back: &[TakenBack]) -> S
 
 /// Tell `room` about a photo of a sheet that can't be used. Once per photo.
 async fn photo_problem(room: &Room, event: &OwnedEventId, text: &str) -> Result<()> {
-    let txn: mxbot_common::matrix_sdk::ruma::OwnedTransactionId =
-        format!("paper-{}", hash(event.as_str())).into();
-    mxbot_common::send::send_with_retry_txn(
+    mxbot_common::send::post(
         room,
-        crate::format::intentional(
-            mxbot_common::matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
-                text,
-            ),
-        ),
-        &txn,
+        &paper_message(text),
+        &SendKey::stored(paper_txn(event)),
     )
     .await?;
     Ok(())
+}
+
+/// The transaction ID of the answer to a photo `event`: once per photo, also after a crash.
+fn paper_txn(event: &OwnedEventId) -> String {
+    format!("paper-{}", hash(event.as_str()))
+}
+
+/// An answer about a photo: plain text (it quotes what was read), pinging nobody.
+fn paper_message(text: &str) -> Message {
+    Message::plain(text)
+}
+
+/// The edit of the preview `id` to its `result`: pings nobody.
+fn paper_result(id: &OwnedEventId, result: &str) -> Message {
+    paper_message(&format!("📷 Cleaning sheet\n{result}")).edit(id, Notify::Everyone)
 }
 fn hash(value: impl Serialize) -> String {
     hex::encode(Sha256::digest(
@@ -877,11 +886,12 @@ pub async fn pdf(doc: &Document) -> Result<Vec<u8>> {
 
 use crate::BotContext;
 use mxbot_common::matrix_sdk::{
-    ruma::{
-        events::room::message::{ImageMessageEventContent, ReplacementMetadata},
-        OwnedEventId, OwnedUserId,
-    },
+    ruma::{events::room::message::ImageMessageEventContent, OwnedEventId, OwnedUserId},
     Room,
+};
+use mxbot_common::{
+    format::{Message, Notify},
+    send::SendKey,
 };
 async fn authorized(ctx: &BotContext, room: &Room, user: &OwnedUserId) -> bool {
     if room.room_id() != ctx.room_id {
@@ -1045,14 +1055,10 @@ pub async fn image(
         }
     };
     // Stable transaction prevents duplicate previews after a crash between send/save.
-    let txn: mxbot_common::matrix_sdk::ruma::OwnedTransactionId =
-        format!("paper-{}", hash(event.as_str())).into();
-    let sent_id = mxbot_common::send::send_with_retry_txn(
+    let sent_id = mxbot_common::send::post(
         room,
-        crate::format::intentional(
-            mxbot_common::matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(text),
-        ),
-        &txn,
+        &paper_message(&text),
+        &SendKey::stored(paper_txn(event)),
     )
     .await?;
     let pending = proposal.result.is_none();
@@ -1061,15 +1067,8 @@ pub async fn image(
     state.save(&ctx.state_path).await?;
     drop(state);
     if pending {
-        use mxbot_common::matrix_sdk::ruma::events::{
-            reaction::ReactionEventContent, relation::Annotation,
-        };
         for key in ["✅", "❌"] {
-            mxbot_common::send::send_with_retry(
-                room,
-                ReactionEventContent::new(Annotation::new(sent_id.clone(), key.into())),
-            )
-            .await?;
+            mxbot_common::reaction::react(room, &sent_id, key, &SendKey::fresh()).await?;
         }
     }
     Ok(())
@@ -1112,13 +1111,8 @@ pub async fn reaction(
         state.save(&ctx.state_path).await?;
     }
     let id = OwnedEventId::try_from(target)?;
-    let content = crate::format::intentional(
-        mxbot_common::matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
-            format!("📷 Cleaning sheet\n{}", p.result.unwrap_or_default()),
-        ),
-    )
-    .make_replacement(ReplacementMetadata::new(id, None));
-    mxbot_common::send::send_with_retry(room, content).await?;
+    let content = paper_result(&id, &p.result.unwrap_or_default());
+    mxbot_common::send::post(room, &content, &SendKey::fresh()).await?;
     if let Some(main) = room.client().get_room(&ctx.room_id) {
         let (y, w) = crate::state::current_iso_week();
         crate::scheduler::refresh_pinned_plan(ctx, &main, y, w).await;
@@ -1818,5 +1812,40 @@ mod tests {
         let _: DomainEvent = serde_json::from_value(old).unwrap();
         let s: State = serde_json::from_str("{}").unwrap();
         assert!(s.paper_documents.is_empty());
+    }
+
+    #[test]
+    fn what_a_photo_gets_back_is_pinned() {
+        let event: OwnedEventId = "$photo:example.org".parse().unwrap();
+        let json = |m: Message| m.to_json(None);
+        assert_eq!(
+            json(paper_message(
+                "📷 Cleaning sheet recognized\n\n✅ Week 10 · @eve:example.org **x**"
+            )),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "📷 Cleaning sheet recognized\n\n✅ Week 10 · @eve:example.org **x**",
+                "m.mentions": {},
+            })
+        );
+        assert_eq!(
+            json(paper_result(&event, "✅ 2 changes applied")),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "* 📷 Cleaning sheet\n✅ 2 changes applied",
+                "m.mentions": {},
+                "m.new_content": {
+                    "msgtype": "m.text",
+                    "body": "📷 Cleaning sheet\n✅ 2 changes applied",
+                    "m.mentions": {},
+                },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$photo:example.org" },
+            })
+        );
+        let room = mxbot_common::matrix_sdk::ruma::room_id!("!cleaning:example.org");
+        assert_eq!(
+            SendKey::stored(paper_txn(&event)).txn_in(room).as_str(),
+            "paper-07f7d144ac01a14da9f4b47f2b69526655f0d5b1e6902702d4bc6eb15bd801a4"
+        );
     }
 }
