@@ -319,7 +319,7 @@ pub(crate) async fn cmd_pdf(
         pdf_bytes,
         matrix_sdk::attachment::AttachmentConfig::new()
             .mentions(Some(matrix_sdk::ruma::events::Mentions::new()))
-            .extra_content(answer_to.map(relation_content)),
+            .extra_content(answer_to.map(|a| relation_content(a.relation()))),
     )
     .await?;
     Ok(None)
@@ -330,7 +330,11 @@ pub(crate) async fn cmd_pdf(
 /// SDK `Reply`, which would first fetch the event answered, and lose the
 /// file if that fails. The SDK still encrypts the event and the upload in
 /// encrypted rooms.
-fn relation_content(relation: Answer) -> serde_json::Map<String, serde_json::Value> {
+fn relation_content(
+    relation: Relation<
+        matrix_sdk::ruma::events::room::message::RoomMessageEventContentWithoutRelation,
+    >,
+) -> serde_json::Map<String, serde_json::Value> {
     let mut content = RoomMessageEventContent::text_plain("");
     content.relates_to = Some(relation);
     let mut json = serde_json::to_value(content).expect("message content serializes");

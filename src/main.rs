@@ -11,7 +11,7 @@ use mxbot_common::{
         ruma::{
             events::{
                 reaction::OriginalSyncReactionEvent,
-                relation::{Reply, Thread},
+                relation::Reply,
                 room::{
                     member::{MembershipState, OriginalSyncRoomMemberEvent},
                     message::{
@@ -83,10 +83,11 @@ fn migrate_rhythms(state: &mut State, interval_weeks: u32) -> bool {
 /// behind a reply counter.)
 fn answer_relation(ev: &OriginalSyncRoomMessageEvent) -> commands::Answer {
     match &ev.content.relates_to {
-        Some(Relation::Thread(thread)) => {
-            Relation::Thread(Thread::reply(thread.event_id.clone(), ev.event_id.clone()))
-        }
-        _ => Relation::Reply(Reply::with_event_id(ev.event_id.clone())),
+        Some(Relation::Thread(thread)) => commands::Answer::InThread {
+            root: thread.event_id.clone(),
+            to: ev.event_id.clone(),
+        },
+        _ => commands::Answer::Reply(ev.event_id.clone()),
     }
 }
 
@@ -421,7 +422,7 @@ async fn main() -> Result<()> {
                             format::mentionify(&joined)
                         };
                         if !private {
-                            content.relates_to = Some(answer_to);
+                            content.relates_to = Some(answer_to.relation());
                         }
                         if let Err(e) =
                             mxbot_common::send::send_with_retry(&r, format::intentional(content))

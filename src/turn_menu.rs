@@ -33,15 +33,13 @@
 
 use anyhow::Result;
 use chrono::NaiveDate;
-use mxbot_common::matrix_sdk::{
-    ruma::{
-        events::{
-            reaction::ReactionEventContent, relation::Annotation,
-            room::message::ReplacementMetadata,
-        },
-        EventId, OwnedEventId, OwnedUserId, UserId,
+use mxbot_common::{
+    format::{Message, Notify},
+    matrix_sdk::{
+        ruma::{EventId, OwnedEventId, OwnedUserId, UserId},
+        Client, Room,
     },
-    Client, Room,
+    send::SendKey,
 };
 
 use crate::{
@@ -597,9 +595,9 @@ pub async fn post_menu(
         menu_text(&state, &menu, in_cleaning_room, crate::state::today())
     };
     menu.rendered = text.clone();
-    let mut content = format::intentional(crate::names::mentionify(ctx, &text, room).await);
-    content.relates_to = relation;
-    let event_id = mxbot_common::send::send_with_retry(room, content).await?;
+    let names = crate::names::labels(ctx, room, &format::extract_mxids(&text)).await;
+    let content = menu_message(&text, &names, relation);
+    let event_id = mxbot_common::send::post(room, &content, &SendKey::fresh()).await?;
     let buttons = menu.turns.len();
     let kind = menu.kind;
     let replaced: Vec<(String, String)> = {
@@ -629,9 +627,8 @@ pub async fn post_menu(
         ) else {
             continue;
         };
-        let edit = format::quiet(format::mentionify(REPLACED))
-            .make_replacement(ReplacementMetadata::new(id, None));
-        if let Err(e) = mxbot_common::send::send_with_retry(&old_room, edit).await {
+        let edit = retired_message(&id);
+        if let Err(e) = mxbot_common::send::post(&old_room, &edit, &SendKey::fresh()).await {
             tracing::warn!("Failed to retire an old turn menu: {e}");
         }
     }
@@ -639,13 +636,42 @@ pub async fn post_menu(
         MenuKind::Mine => &[trades::SWAP, trades::ASK],
         MenuKind::Take => &[CONFIRM],
     };
-    for key in NUMBERS[..buttons].iter().chain(actions).copied() {
-        let reaction = ReactionEventContent::new(Annotation::new(event_id.clone(), key.into()));
-        if let Err(e) = mxbot_common::send::send_with_retry(room, reaction).await {
+    let keys: Vec<&str> = NUMBERS[..buttons].iter().chain(actions).copied().collect();
+    let sent = mxbot_common::reaction::buttons(room, &event_id, &keys, &SendKey::fresh()).await;
+    for (key, result) in keys.iter().zip(sent) {
+        if let Err(e) = result {
             tracing::warn!("Failed to seed {key} on a turn menu: {e}");
         }
     }
     Ok(())
+}
+
+/// A menu's `text` with its pills named by `names`, as `relation` (if given): it pings who it
+/// mentions.
+fn menu_message(
+    text: &str,
+    names: &std::collections::HashMap<String, String>,
+    relation: Option<Answer>,
+) -> Message {
+    let message = format::named(text, names);
+    match relation {
+        Some(answer) => answer.apply(message),
+        None => message,
+    }
+}
+
+/// The edit of an old menu `id` once a newer one replaced it: pings nobody.
+fn retired_message(id: &EventId) -> Message {
+    format::message(REPLACED).edit(id, Notify::Nobody)
+}
+
+/// The edit of menu `id` to what it shows now (`text`): pings nobody.
+fn refreshed_message(
+    id: &EventId,
+    text: &str,
+    names: &std::collections::HashMap<String, String>,
+) -> Message {
+    format::named(text, names).edit(id, Notify::Nobody)
 }
 
 /// What follows a takeover from a menu, once the state is saved.
@@ -834,7 +860,8 @@ pub async fn on_reaction(
         let menu_id = reacted_to.parse::<OwnedEventId>();
         match menu_id {
             Ok(id) => {
-                if let Err(e) = room.redact(&id, None, None).await {
+                if let Err(e) = mxbot_common::send::redact(room, &id, None, &SendKey::fresh()).await
+                {
                     tracing::warn!("Failed to remove a used take menu: {e}");
                 }
             }
@@ -871,9 +898,9 @@ pub async fn refresh_all(ctx: &BotContext, client: &Client) {
         let Some(room) = client.get_room(&room_id) else {
             continue;
         };
-        let edit = format::quiet(crate::names::mentionify(ctx, &text, &room).await)
-            .make_replacement(ReplacementMetadata::new(event_id, None));
-        match mxbot_common::send::send_with_retry(&room, edit).await {
+        let names = crate::names::labels(ctx, &room, &format::extract_mxids(&text)).await;
+        let edit = refreshed_message(&event_id, &text, &names);
+        match mxbot_common::send::post(&room, &edit, &SendKey::fresh()).await {
             Ok(_) => {
                 let mut state = ctx.state.lock().await;
                 if let Some(menu) = state.turn_menus.get_mut(&id) {
@@ -1226,5 +1253,96 @@ mod tests {
     fn nobody_without_groups_gets_a_take_menu() {
         let (state, _, _, today) = bobs_turns();
         assert!(new_take_menu(&state, "@dan:x.org", "!r:x.org", today).is_none());
+    }
+
+    // ── What a menu sends, pinned ────────────────────────────────────────────
+
+    fn json(message: &Message) -> serde_json::Value {
+        message.to_json(None)
+    }
+
+    fn menu_event() -> OwnedEventId {
+        "$menu:example.org".parse().unwrap()
+    }
+
+    fn command_event() -> OwnedEventId {
+        "$command:example.org".parse().unwrap()
+    }
+
+    const MENU: &str = "📅 **Your next turns** · @bob:example.org\n1️⃣ Kitchen · now";
+    const MENU_HTML: &str = "📅 <strong>Your next turns</strong> · <a href=\"https://matrix.to/#/@bob:example.org\">Bob B.</a><br>1️⃣ Kitchen · now";
+
+    fn reply_to_command() -> Answer {
+        Answer::Reply(command_event())
+    }
+
+    fn in_thread_of_command() -> Answer {
+        Answer::InThread {
+            root: "$root:example.org".parse().unwrap(),
+            to: command_event(),
+        }
+    }
+
+    #[test]
+    fn a_menu_and_its_edits_notify_as_before() {
+        let names =
+            std::collections::HashMap::from([("@bob:example.org".to_owned(), "Bob B.".to_owned())]);
+        let body = "📅 Your next turns · Bob B.\n1️⃣ Kitchen · now";
+        assert_eq!(
+            json(&menu_message(MENU, &names, Some(reply_to_command()))),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": body,
+                "format": "org.matrix.custom.html",
+                "formatted_body": MENU_HTML,
+                "m.mentions": { "user_ids": ["@bob:example.org"] },
+                "m.relates_to": { "m.in_reply_to": { "event_id": "$command:example.org" } },
+            })
+        );
+        assert_eq!(
+            json(&menu_message(MENU, &names, Some(in_thread_of_command())))["m.relates_to"],
+            serde_json::json!({
+                "rel_type": "m.thread",
+                "event_id": "$root:example.org",
+                "m.in_reply_to": { "event_id": "$command:example.org" },
+            })
+        );
+        // In a private chat: no relation.
+        assert!(json(&menu_message(MENU, &names, None))
+            .get("m.relates_to")
+            .is_none());
+
+        assert_eq!(
+            json(&refreshed_message(&menu_event(), MENU, &names)),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": format!("* {body}"),
+                "format": "org.matrix.custom.html",
+                "formatted_body": format!("* {MENU_HTML}"),
+                "m.mentions": {},
+                "m.new_content": {
+                    "msgtype": "m.text",
+                    "body": body,
+                    "format": "org.matrix.custom.html",
+                    "formatted_body": MENU_HTML,
+                    "m.mentions": {},
+                },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$menu:example.org" },
+            })
+        );
+        assert_eq!(
+            json(&retired_message(&menu_event())),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "* ⌛ Replaced by a newer menu.",
+                "m.mentions": {},
+                "m.new_content": {
+                    "msgtype": "m.text",
+                    "body": "⌛ Replaced by a newer menu.",
+                    "m.mentions": {},
+                },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$menu:example.org" },
+            })
+        );
     }
 }

@@ -4,11 +4,11 @@ use matrix_sdk::{
         events::room::message::{
             Relation, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
         },
-        OwnedUserId,
+        OwnedEventId, OwnedUserId,
     },
     Room,
 };
-use mxbot_common::matrix_sdk;
+use mxbot_common::{format::Message, matrix_sdk};
 use uuid::Uuid;
 
 use crate::{
@@ -82,7 +82,35 @@ fn tokenize(line: &str) -> Vec<String> {
 
 /// How an answer relates to what it answers: a reply, or a reply in the
 /// thread the command was written in.
-pub type Answer = Relation<RoomMessageEventContentWithoutRelation>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Reply(OwnedEventId),
+    InThread {
+        root: OwnedEventId,
+        to: OwnedEventId,
+    },
+}
+
+impl Answer {
+    /// `message` as this answer.
+    pub fn apply(&self, message: Message) -> Message {
+        match self {
+            Answer::Reply(to) => message.reply_to(to),
+            Answer::InThread { root, to } => message.thread_reply(root, to),
+        }
+    }
+
+    /// This answer as the relation of an event content built by hand (a file, for now).
+    pub fn relation(&self) -> Relation<RoomMessageEventContentWithoutRelation> {
+        use matrix_sdk::ruma::events::relation::{Reply, Thread};
+        match self {
+            Answer::Reply(to) => Relation::Reply(Reply::with_event_id(to.clone())),
+            Answer::InThread { root, to } => {
+                Relation::Thread(Thread::reply(root.clone(), to.clone()))
+            }
+        }
+    }
+}
 
 pub async fn handle(
     ctx: &BotContext,

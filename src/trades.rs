@@ -23,10 +23,7 @@ use std::collections::HashSet;
 use anyhow::Result;
 use chrono::NaiveDate;
 use mxbot_common::matrix_sdk::{
-    ruma::{
-        events::{relation::Reply, room::message::Relation},
-        EventId, OwnedEventId, OwnedUserId, UserId,
-    },
+    ruma::{EventId, OwnedEventId, OwnedUserId, UserId},
     Room,
 };
 use mxbot_common::{
@@ -1485,7 +1482,7 @@ async fn take_menu(ctx: &BotContext, room: &Room, sender: &UserId, plan_id: &str
     let private = crate::help_board::private_chat(ctx, &room.client(), &sender.to_owned()).await;
     let target = private.as_ref().unwrap_or(room);
     let relation = match (&private, plan_id.parse::<OwnedEventId>()) {
-        (None, Ok(plan)) => Some(Relation::Reply(Reply::with_event_id(plan))),
+        (None, Ok(plan)) => Some(crate::commands::Answer::Reply(plan)),
         _ => None,
     };
     match crate::turn_menu::post_take(ctx, target, sender, relation).await {
@@ -1609,7 +1606,7 @@ async fn ask(
             } else {
                 "🤔 Which one? Tap its number, then 🆘.".to_owned()
             });
-            let relation = Some(Relation::Reply(Reply::with_event_id(plan)));
+            let relation = Some(crate::commands::Answer::Reply(plan));
             if let Err(e) = crate::turn_menu::post_menu(ctx, room, menu, relation).await {
                 tracing::warn!("Failed to post a turn menu for a 🆘: {e}");
             }

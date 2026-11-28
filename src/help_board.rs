@@ -125,7 +125,7 @@ pub async fn run(
             // The menu of their turns. The plain list when they have none.
             let relation = private
                 .is_none()
-                .then(|| Relation::Reply(Reply::with_event_id(board.clone())));
+                .then(|| crate::commands::Answer::Reply(board.clone()));
             match crate::turn_menu::post(ctx, target, user, crate::turn_menu::DEFAULT, relation)
                 .await
             {
@@ -137,7 +137,7 @@ pub async fn run(
         Action::Take => {
             let relation = private
                 .is_none()
-                .then(|| Relation::Reply(Reply::with_event_id(board.clone())));
+                .then(|| crate::commands::Answer::Reply(board.clone()));
             match crate::turn_menu::post_take(ctx, target, user, relation).await {
                 Ok(true) => Ok(None),
                 Ok(false) => Ok(Some(crate::turn_menu::NOTHING_TO_TAKE.to_owned())),
@@ -154,7 +154,7 @@ pub async fn run(
         Action::Pdf => {
             let answer_to = private
                 .is_none()
-                .then(|| Relation::Reply(Reply::with_event_id(board.clone())));
+                .then(|| crate::commands::Answer::Reply(board.clone()));
             crate::commands::cmd_pdf(ctx, user, target, &[], answer_to)
                 .await
                 // A reply only when it went wrong; the file speaks for itself.
