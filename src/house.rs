@@ -186,7 +186,7 @@ pub fn describe(state: &State, group: &CleaningGroup) -> Option<String> {
     let names = |ids: &[PersonId]| {
         ids.iter()
             .filter_map(|id| state.person_by_id(id))
-            .map(|p| p.display_name.clone())
+            .map(|p| crate::format::literal(&p.display_name))
             .collect::<Vec<_>>()
             .join(", ")
     };

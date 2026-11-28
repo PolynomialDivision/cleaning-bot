@@ -482,7 +482,7 @@ fn requester_link(state: &State, req: &HelpRequest) -> String {
 fn display_name(state: &State, mxid: &str) -> String {
     state
         .person_by_matrix_id(mxid)
-        .map(|p| p.display_name.clone())
+        .map(|p| crate::format::literal(&p.display_name))
         .unwrap_or_else(|| mxid.to_owned())
 }
 

@@ -190,7 +190,7 @@ pub(crate) async fn cmd_stats(ctx: &BotContext, args: &[&str]) -> Result<Option<
         let mut lines = vec![
             format!(
                 "📊 **Stats** · {} · since W{start_w} ({})",
-                ps.display_name,
+                crate::format::literal(&ps.display_name),
                 week_dates(start_y, start_w)
             ),
             format!("Groups: {}", ps.group_names),
@@ -323,7 +323,7 @@ pub(crate) fn welcome_target(
         Some(person) => person.matrix_id.clone().ok_or_else(|| {
             format!(
                 "🔗 {} has no Matrix account. Link one first (!member link).",
-                person.display_name
+                crate::format::literal(&person.display_name)
             )
         }),
         None if query.starts_with('@') => {

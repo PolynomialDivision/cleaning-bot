@@ -76,7 +76,7 @@ pub fn relative(turn: Turn, rhythm: &Rhythm, today: NaiveDate) -> String {
 pub fn user_link(person: &Person) -> String {
     match person.matrix_id.as_deref() {
         Some(mxid) => link_to(mxid, &person.display_name),
-        None => person.display_name.clone(),
+        None => crate::format::literal(&person.display_name),
     }
 }
 

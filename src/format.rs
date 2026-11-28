@@ -21,14 +21,14 @@ use mxbot_common::matrix_sdk::ruma::events::Mentions;
 use mxbot_common::matrix_sdk::ruma::{events::room::message::RoomMessageEventContent, OwnedUserId};
 
 // Display names: `crate::names` (room member, global profile, stored name).
-pub use mxbot_common::format::{extract_mxids, Message, Text};
+pub use mxbot_common::format::{extract_mxids, literal, Message, Text};
 // The old path, kept for tests that compare with it.
 #[cfg(test)]
 pub use mxbot_common::format::{mentionify, mentionify_with_names};
 
 /// `text` (the bot's markup) as a message: notifies exactly who it mentions with `@user:server`.
 pub fn message(text: &str) -> Message {
-    Message::text(Text::new().trusted_markup(text))
+    Message::text(Text::new().trusted_markup(quoted_as_is(text)))
 }
 
 /// [`message`] as event content: a command's answer, sent by whoever handles the command.
@@ -38,7 +38,26 @@ pub fn content(text: &str) -> RoomMessageEventContent {
 
 /// [`message`] with its pills labelled by `names` (Matrix ID → display name).
 pub fn named(text: &str, names: &HashMap<String, String>) -> Message {
-    Message::text(Text::new().trusted_markup(text).names(names))
+    Message::text(Text::new().trusted_markup(quoted_as_is(text)).names(names))
+}
+
+/// `text` with what it quotes in «…» shown as it is ([`literal`]): what someone typed («Bath
+/// 2»), a name from the directory or a group's name, never markup or a mention.
+fn quoted_as_is(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('«') {
+        let after = &rest[open + '«'.len_utf8()..];
+        let Some(close) = after.find('»') else {
+            break;
+        };
+        out.push_str(&rest[..open + '«'.len_utf8()]);
+        out.push_str(&literal(&after[..close]));
+        out.push('»');
+        rest = &after[close + '»'.len_utf8()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `text` with its pills labelled by `names`, notifying exactly `notify` (Matrix IDs; not

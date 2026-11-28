@@ -780,7 +780,10 @@ pub(crate) fn reminder_text(
                 a.end,
                 format!(
                     "{} ({})",
-                    person.mxid.as_deref().unwrap_or(&person.name),
+                    person
+                        .mxid
+                        .clone()
+                        .unwrap_or_else(|| crate::format::literal(&person.name)),
                     what(a)
                 ),
             ));
@@ -1253,7 +1256,10 @@ fn next_week_lines(
                 } else {
                     ""
                 };
-                let who = p.mxid.as_deref().unwrap_or(&p.name);
+                let who = p
+                    .mxid
+                    .clone()
+                    .unwrap_or_else(|| crate::format::literal(&p.name));
                 format!("{icon}{what}: {who}{away}")
             }
         });

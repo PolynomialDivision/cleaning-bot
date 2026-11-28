@@ -134,7 +134,7 @@ pub(crate) async fn remove_matrix_participant(
     // By name: being taken off the plan is no reason for a ping.
     let who = state
         .person_by_id(&person_id)
-        .map(|p| p.display_name.clone())
+        .map(|p| crate::format::literal(&p.display_name))
         .unwrap_or_else(|| mxid.to_owned());
     let group = group_name_of(&state, &group_id);
     Ok(Some(format!("👋 Removed {who} from {group}\n{summary}")))

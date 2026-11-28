@@ -131,7 +131,7 @@ pub(crate) async fn cmd_addperson(
         .person_by_id(&person_id)
         .map(|p| match p.matrix_id.as_deref() {
             Some(mxid) => mxid.to_owned(),
-            None => format!("{} (no Matrix)", p.display_name),
+            None => format!("{} (no Matrix)", crate::format::literal(&p.display_name)),
         })
         .unwrap_or(name);
     let group = group_name_of(&state, &group_id);
@@ -191,8 +191,8 @@ pub(crate) async fn cmd_removeperson(
     let summary = departure_summary(&state, &group_id, &departure);
     let who = state
         .person_by_id(&person_id)
-        .map(|p| p.display_name.clone())
-        .unwrap_or(query);
+        .map(|p| crate::format::literal(&p.display_name))
+        .unwrap_or_else(|| crate::format::literal(&query));
     let group = group_name_of(&state, &group_id);
     state.save(&ctx.state_path).await?;
     Ok(Some(format!("👋 Removed {who} from {group}\n{summary}")))
@@ -958,7 +958,7 @@ pub(crate) async fn cmd_absent(
     if groups.is_empty() {
         return Ok(Some(format!(
             "{} is not in any group.",
-            person.display_name
+            crate::format::literal(&person.display_name)
         )));
     }
 
@@ -1014,7 +1014,7 @@ pub(crate) async fn cmd_absent(
     };
     Ok(Some(format!(
         "🌴 {} away for {weeks} week{} · back week {} ({}){note}",
-        person.display_name,
+        crate::format::literal(&person.display_name),
         if weeks == 1 { "" } else { "s" },
         end.1,
         week_dates(end.0, end.1)

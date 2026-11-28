@@ -6787,3 +6787,99 @@ async fn a_selector_check_mark_without_a_fresh_question_does_nothing() {
     drop(state);
     let _ = tokio::fs::remove_file(path).await;
 }
+
+/// A display name is the resident's own text, and so is what someone types: in a message it is
+/// shown as it is, never markup, a link or a mention.
+#[test]
+fn a_display_name_or_typed_text_is_shown_as_it_is() {
+    let eve = "@eve:example.org **now** [click](https://evil.example)";
+    let html = "@eve:example.org **now** [click](https://evil.example)";
+    let mut state = State::default();
+    let mut mia = Person::new_matrix("@mia:example.org");
+    mia.display_name = eve.to_owned();
+    let mut gone = Person::new_matrix("@gone:example.org");
+    gone.display_name = eve.to_owned();
+    gone.active = false;
+    let group = CleaningGroup::new("Kitchen");
+    let group_id = group.id.clone();
+    state.cleaning_groups.push(group);
+    let gone_id = gone.id.clone();
+    let mia_id = mia.id.clone();
+    state.persons.extend([mia.clone(), gone]);
+
+    // As a pill, a label: the name is the pill's text, the mention is Mia's.
+    let names = std::collections::HashMap::from([("@mia:example.org".to_owned(), eve.to_owned())]);
+    let plan = crate::format::addressed(
+        "⬜ @mia:example.org · Kitchen",
+        &names,
+        &["@mia:example.org".to_owned()],
+    )
+    .to_json(None);
+    assert_eq!(
+        plan["formatted_body"],
+        format!("⬜ <a href=\"https://matrix.to/#/@mia:example.org\">{html}</a> · Kitchen")
+    );
+    assert_eq!(
+        plan["m.mentions"],
+        serde_json::json!({ "user_ids": ["@mia:example.org"] })
+    );
+
+    // Someone who moved out is named in a change notice: as text.
+    let changes = [crate::notices::Change {
+        group_id,
+        slot_index: 0,
+        turn: Turn::new(2026, 42, 0),
+        now: Some(mia_id),
+        was: Some(gone_id),
+    }];
+    let (text, mxids) = crate::notices::notice_text(&state, &changes).unwrap();
+    let notice = crate::format::addressed(&text, &names, &mxids).to_json(None);
+    let shown = notice["formatted_body"].as_str().unwrap();
+    assert!(shown.contains(&format!("{html} ➡️ <a href")), "{shown}");
+    assert!(
+        !shown.contains("evil.example\"") && !shown.contains("<strong>now"),
+        "{shown}"
+    );
+    assert_eq!(
+        notice["m.mentions"],
+        serde_json::json!({ "user_ids": ["@mia:example.org"] })
+    );
+
+    // A command's answer naming people: the name as text, nobody pinged by it.
+    let answer = crate::format::content(&format!(
+        "👋 Removed {} from Kitchen",
+        crate::view::user_link(&Person {
+            matrix_id: None,
+            ..mia.clone()
+        })
+    ));
+    let answer = serde_json::to_value(&answer).unwrap();
+    assert_eq!(answer["body"], format!("👋 Removed {eve} from Kitchen"));
+    assert_eq!(answer["m.mentions"], serde_json::json!({}));
+    assert!(answer.get("formatted_body").is_none(), "{answer}");
+
+    // What someone typed, quoted back.
+    let answer = serde_json::to_value(crate::format::content(&group_not_found(eve))).unwrap();
+    assert_eq!(answer["m.mentions"], serde_json::json!({}));
+    assert_eq!(
+        answer["formatted_body"],
+        format!("❌ Group «{html}» not found.<br>👉 !groups lists them.")
+    );
+    let ambiguous = lookup_person(
+        &{
+            let mut two = state.clone();
+            let mut other = Person::new_matrix("@mia2:example.org");
+            other.display_name = eve.to_owned();
+            two.persons.push(other);
+            two
+        },
+        eve,
+    )
+    .unwrap_err();
+    let answer = serde_json::to_value(crate::format::content(&ambiguous)).unwrap();
+    assert_eq!(answer["m.mentions"], serde_json::json!({}), "{answer}");
+    assert!(!answer["formatted_body"]
+        .as_str()
+        .unwrap()
+        .contains("evil.example\""));
+}

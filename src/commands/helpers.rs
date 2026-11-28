@@ -866,7 +866,7 @@ pub(crate) fn departure_summary(
         let turn = Turn::new(a.iso_year, a.iso_week, a.shift);
         let now = state
             .slot_assignee(group, a.slot_index, turn)
-            .map(|p| p.display_name.clone())
+            .map(|p| crate::format::literal(&p.display_name))
             .unwrap_or_else(|| "nobody".into());
         let duty = Duty {
             group: group.clone(),
@@ -1295,9 +1295,13 @@ pub(crate) fn lookup_person<'a>(
                 .iter()
                 .map(|p| match p.matrix_id.as_deref() {
                     Some(mxid) => {
-                        format!("{} ({})", p.display_name, crate::view::user_id_link(mxid))
+                        format!(
+                            "{} ({})",
+                            crate::format::literal(&p.display_name),
+                            crate::view::user_id_link(mxid)
+                        )
                     }
-                    None => format!("{} (no Matrix)", p.display_name),
+                    None => format!("{} (no Matrix)", crate::format::literal(&p.display_name)),
                 })
                 .collect();
             Err(format!(
@@ -1311,9 +1315,14 @@ pub(crate) fn lookup_person<'a>(
 
 pub(crate) fn person_label(person: &Person) -> String {
     match person.matrix_id.as_deref() {
-        Some(mxid) if person.display_name != mxid => format!("{} ({mxid})", person.display_name),
+        Some(mxid) if person.display_name != mxid => {
+            format!("{} ({mxid})", crate::format::literal(&person.display_name))
+        }
         Some(mxid) => mxid.to_owned(),
-        None => format!("{} (no Matrix)", person.display_name),
+        None => format!(
+            "{} (no Matrix)",
+            crate::format::literal(&person.display_name)
+        ),
     }
 }
 

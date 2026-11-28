@@ -179,7 +179,7 @@ pub(crate) fn notice_text(state: &State, changes: &[Change]) -> Option<(String, 
                 mxids.push(mxid.clone());
                 Some(mxid.clone())
             }
-            _ => Some(person.display_name.clone()),
+            _ => Some(crate::format::literal(&person.display_name)),
         }
     };
     for change in changes {

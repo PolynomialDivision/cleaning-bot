@@ -688,10 +688,12 @@ fn depart(
 }
 
 fn resident_name(resident: &Resident) -> String {
+    // From the directory: shown as it is.
+    let username = crate::format::literal(&resident.username);
     if resident.name.is_empty() || resident.name == resident.username {
-        resident.username.clone()
+        username
     } else {
-        format!("{} ({})", resident.name, resident.username)
+        format!("{} ({username})", crate::format::literal(&resident.name))
     }
 }
 

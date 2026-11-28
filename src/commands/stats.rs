@@ -32,7 +32,10 @@ pub(crate) async fn cmd_leaderboard(ctx: &BotContext) -> Result<Option<String>> 
         let pct = (ps.completion_rate * 100.0).round() as u32;
         lines.push(format!(
             "{medal} {}  {}/{} ({}%){streak}{skips}",
-            ps.display_name, ps.completed, ps.due_weeks, pct
+            crate::format::literal(&ps.display_name),
+            ps.completed,
+            ps.due_weeks,
+            pct
         ));
     }
     Ok(Some(lines.join("\n")))
@@ -79,7 +82,10 @@ pub(crate) async fn cmd_fairness(ctx: &BotContext, args: &[&str]) -> Result<Opti
             let icon = load_icon(e.actual_load, e.expected_load);
             out.push(format!(
                 "{icon} **{}**  {}/{:.0} ({})",
-                e.display_name, e.actual, e.expected as u32, pct,
+                crate::format::literal(&e.display_name),
+                e.actual,
+                e.expected as u32,
+                pct,
             ));
         }
         out.push(format!("Score {}/100", report.fairness_score));
@@ -135,7 +141,7 @@ pub(crate) async fn cmd_workload(ctx: &BotContext) -> Result<Option<String>> {
             let icon = load_icon(e.actual_cli_per_year, e.expected_cli_per_year);
             format!(
                 "{icon} **{}**  {} · {} · {}",
-                e.display_name,
+                crate::format::literal(&e.display_name),
                 pct,
                 ratio_str,
                 e.group_names.join(", "),
@@ -143,7 +149,7 @@ pub(crate) async fn cmd_workload(ctx: &BotContext) -> Result<Option<String>> {
         } else {
             format!(
                 "**{}**  {} · {}",
-                e.display_name,
+                crate::format::literal(&e.display_name),
                 ratio_str,
                 e.group_names.join(", "),
             )
@@ -155,13 +161,13 @@ pub(crate) async fn cmd_workload(ctx: &BotContext) -> Result<Option<String>> {
         let most = report
             .most_loaded
             .first()
-            .map(String::as_str)
-            .unwrap_or("-");
+            .map(|name| crate::format::literal(name))
+            .unwrap_or_else(|| "-".to_owned());
         let least = report
             .least_loaded
             .first()
-            .map(String::as_str)
-            .unwrap_or("-");
+            .map(|name| crate::format::literal(name))
+            .unwrap_or_else(|| "-".to_owned());
         if most != least {
             out.push(format!("⬆ {most} · ⬇ {least}"));
         }
@@ -269,7 +275,7 @@ pub(crate) fn blame_group(state: &crate::state::State, group: &CleaningGroup) ->
     let members_text = state
         .members_of(group)
         .iter()
-        .map(|p| p.display_name.as_str())
+        .map(|p| crate::format::literal(&p.display_name))
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -293,8 +299,8 @@ pub(crate) fn blame_group(state: &crate::state::State, group: &CleaningGroup) ->
     if let Some(last) = state.last_completion(&group.id) {
         let by = state
             .person_by_id(&last.completed_by_id)
-            .map(|p| p.display_name.as_str())
-            .unwrap_or("?");
+            .map(|p| crate::format::literal(&p.display_name))
+            .unwrap_or_else(|| "?".to_owned());
         let turn = Turn::new(last.iso_year, last.iso_week, last.shift);
         lines.push(format!(
             "Last: week {} ({}) by {by}",
