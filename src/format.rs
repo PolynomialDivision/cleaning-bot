@@ -27,7 +27,6 @@ pub use mxbot_common::format::{extract_mxids, Message, Text};
 pub use mxbot_common::format::{mentionify, mentionify_with_names};
 
 /// `text` (the bot's markup) as a message: notifies exactly who it mentions with `@user:server`.
-#[cfg(test)]
 pub fn message(text: &str) -> Message {
     Message::text(Text::new().trusted_markup(text))
 }

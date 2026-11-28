@@ -24,17 +24,16 @@ use anyhow::Result;
 use chrono::NaiveDate;
 use mxbot_common::matrix_sdk::{
     ruma::{
-        events::{
-            reaction::ReactionEventContent,
-            relation::{Annotation, Reply},
-            room::message::{Relation, ReplacementMetadata, RoomMessageEventContent},
-            Mentions,
-        },
+        events::{relation::Reply, room::message::Relation},
         EventId, OwnedEventId, OwnedUserId, UserId,
     },
     Room,
 };
-use mxbot_common::reaction;
+use mxbot_common::{
+    format::{Message, Notify},
+    reaction,
+    send::SendKey,
+};
 
 use crate::{
     analytics::DomainEvent,
@@ -1060,19 +1059,14 @@ pub fn take_over(
 
 // ── Matrix ────────────────────────────────────────────────────────────────────
 
-fn mentions(mxids: &[String]) -> Mentions {
-    Mentions::with_user_ids(mxids.iter().filter_map(|m| m.parse::<OwnedUserId>().ok()))
+/// Who of `mxids` is a Matrix ID.
+fn user_ids(mxids: &[String]) -> Vec<OwnedUserId> {
+    mxids.iter().filter_map(|m| m.parse().ok()).collect()
 }
 
-async fn content(
-    ctx: &BotContext,
-    room: &Room,
-    text: &str,
-    notify: &[String],
-) -> RoomMessageEventContent {
-    let mut content = crate::names::mentionify(ctx, text, room).await;
-    content.mentions = Some(mentions(notify));
-    content
+async fn content(ctx: &BotContext, room: &Room, text: &str, notify: &[String]) -> Message {
+    let names = crate::names::labels(ctx, room, &format::extract_mxids(text)).await;
+    format::addressed(text, &names, notify)
 }
 
 /// Edit `event_id` to `text`, notifying who of `notify` wasn't in `before`.
@@ -1087,10 +1081,9 @@ async fn edit(
     let Ok(id) = event_id.parse::<OwnedEventId>() else {
         return false;
     };
-    let edit = content(ctx, room, text, notify)
-        .await
-        .make_replacement(ReplacementMetadata::new(id, Some(mentions(before))));
-    match mxbot_common::send::send_with_retry(room, edit).await {
+    let names = crate::names::labels(ctx, room, &format::extract_mxids(text)).await;
+    let edit = edit_message(&id, text, &names, notify, before);
+    match mxbot_common::send::post(room, &edit, &SendKey::fresh()).await {
         Ok(_) => true,
         Err(e) => {
             tracing::warn!("Failed to update a swap message: {e}");
@@ -1099,22 +1092,37 @@ async fn edit(
     }
 }
 
+/// The edit of a swap message `id` to `text`, notifying who of `notify` wasn't in `before`.
+fn edit_message(
+    id: &EventId,
+    text: &str,
+    names: &std::collections::HashMap<String, String>,
+    notify: &[String],
+    before: &[String],
+) -> Message {
+    format::addressed(text, names, notify).edit(id, Notify::only_new(user_ids(before)))
+}
+
+/// `text` for `user`, as a reply to `to`: it pings them.
+fn reply_message(to: &EventId, user: &str, text: &str) -> Message {
+    format::message(&format!("{user} {text}")).reply_to(to)
+}
+
 /// A short answer to `user`, as a reply to `to`.
 async fn reply(room: &Room, to: &str, user: &str, text: &str) {
     let Ok(id) = to.parse::<OwnedEventId>() else {
         return;
     };
-    let mut content = format::intentional(format::mentionify(&format!("{user} {text}")));
-    content.relates_to = Some(Relation::Reply(Reply::with_event_id(id)));
-    if let Err(e) = mxbot_common::send::send_with_retry(room, content).await {
+    let content = reply_message(&id, user, text);
+    if let Err(e) = mxbot_common::send::post(room, &content, &SendKey::fresh()).await {
         tracing::warn!("Failed to answer a swap reaction: {e}");
     }
 }
 
 async fn seed(room: &Room, event_id: &OwnedEventId, keys: &[&str]) {
-    for key in keys {
-        let reaction = ReactionEventContent::new(Annotation::new(event_id.clone(), (*key).into()));
-        if let Err(e) = mxbot_common::send::send_with_retry(room, reaction).await {
+    let sent = reaction::buttons(room, event_id, keys, &SendKey::fresh()).await;
+    for (key, result) in keys.iter().zip(sent) {
+        if let Err(e) = result {
             tracing::warn!("Failed to seed {key}: {e}");
         }
     }
@@ -1155,16 +1163,19 @@ pub async fn post_early_swap(
         record.rendered = early_text(&state, &record);
         (record.rendered.clone(), record.moved.clone(), record)
     };
-    let event_id =
-        match mxbot_common::send::send_with_retry(room, content(ctx, room, &text, &notify).await)
-            .await
-        {
-            Ok(event_id) => event_id,
-            Err(e) => {
-                tracing::warn!("Failed to tell about an early swap: {e}");
-                return;
-            }
-        };
+    let event_id = match mxbot_common::send::post(
+        room,
+        &content(ctx, room, &text, &notify).await,
+        &SendKey::fresh(),
+    )
+    .await
+    {
+        Ok(event_id) => event_id,
+        Err(e) => {
+            tracing::warn!("Failed to tell about an early swap: {e}");
+            return;
+        }
+    };
     {
         let mut state = ctx.state.lock().await;
         state.early_swaps.insert(event_id.to_string(), record);
@@ -1180,16 +1191,19 @@ pub async fn post_request(
     mut req: HelpRequest,
 ) -> Option<OwnedEventId> {
     let (text, notify) = request_text(&*ctx.state.lock().await, &req);
-    let event_id =
-        match mxbot_common::send::send_with_retry(room, content(ctx, room, &text, &notify).await)
-            .await
-        {
-            Ok(event_id) => event_id,
-            Err(e) => {
-                tracing::warn!("Failed to post a 🆘 request: {e}");
-                return None;
-            }
-        };
+    let event_id = match mxbot_common::send::post(
+        room,
+        &content(ctx, room, &text, &notify).await,
+        &SendKey::fresh(),
+    )
+    .await
+    {
+        Ok(event_id) => event_id,
+        Err(e) => {
+            tracing::warn!("Failed to post a 🆘 request: {e}");
+            return None;
+        }
+    };
     let swap_only = req.swap_only;
     let unasked = req.unasked;
     req.rendered = text;
@@ -1392,9 +1406,9 @@ async fn offer(
     let Ok(request_event) = request_id.parse::<OwnedEventId>() else {
         return;
     };
-    let mut message = content(ctx, room, &card.rendered, &[]).await;
-    message.relates_to = Some(Relation::Reply(Reply::with_event_id(request_event)));
-    let event_id = match mxbot_common::send::send_with_retry(room, message).await {
+    let names = crate::names::labels(ctx, room, &format::extract_mxids(&card.rendered)).await;
+    let message = format::addressed(&card.rendered, &names, &[]).reply_to(&request_event);
+    let event_id = match mxbot_common::send::post(room, &message, &SendKey::fresh()).await {
         Ok(event_id) => event_id,
         Err(e) => {
             tracing::warn!("Failed to ask to confirm a takeover: {e}");
@@ -1836,17 +1850,32 @@ pub async fn tidy(ctx: &BotContext, room: &Room, nudge: bool) {
         let Ok(event_id) = id.parse::<OwnedEventId>() else {
             continue;
         };
-        let text = format!(
-            "👀 Still nobody for **{}**.\n{}, can you sort it? (!plan assign)",
-            label.unwrap_or_default(),
-            admins.join(" ")
-        );
-        let mut message = content(ctx, room, &text, &admins).await;
-        message.relates_to = Some(Relation::Reply(Reply::with_event_id(event_id)));
-        if let Err(e) = mxbot_common::send::send_with_retry(room, message).await {
+        let text = nudge_text(label.as_deref(), &admins);
+        let names = crate::names::labels(ctx, room, &admins).await;
+        let message = nudge_message(&event_id, &text, &names, &admins);
+        if let Err(e) = mxbot_common::send::post(room, &message, &SendKey::fresh()).await {
             tracing::warn!("Failed to tell the admins about a 🆘: {e}");
         }
     }
+}
+
+/// Asks the admins to sort out a 🆘 nobody took (`label`: the turn).
+fn nudge_text(label: Option<&str>, admins: &[String]) -> String {
+    format!(
+        "👀 Still nobody for **{}**.\n{}, can you sort it? (!plan assign)",
+        label.unwrap_or_default(),
+        admins.join(" ")
+    )
+}
+
+/// [`nudge_text`] as a reply to the request `to`, pinging the admins.
+fn nudge_message(
+    to: &EventId,
+    text: &str,
+    names: &std::collections::HashMap<String, String>,
+    admins: &[String],
+) -> Message {
+    format::addressed(text, names, admins).reply_to(to)
 }
 
 #[cfg(test)]
@@ -2471,5 +2500,95 @@ mod tests {
         );
         assert_eq!(told(&state, week, 1), Some(Some(ids[1].clone())));
         assert_eq!(told(&state, next, 0), Some(Some(ids[2].clone())));
+    }
+
+    // ── What swaps send, pinned ──────────────────────────────────────────────
+
+    fn json(message: &Message) -> serde_json::Value {
+        message.to_json(None)
+    }
+
+    fn request_event() -> OwnedEventId {
+        "$request:example.org".parse().unwrap()
+    }
+
+    #[test]
+    fn swap_messages_notify_as_before() {
+        let names = std::collections::HashMap::from([
+            ("@alice:example.org".to_owned(), "Alice A.".to_owned()),
+            ("@bob:example.org".to_owned(), "Bob".to_owned()),
+        ]);
+        // A request brought up to date: Bob took it, Alice asked; only Bob is new.
+        let text = "✅ @bob:example.org takes over from @alice:example.org";
+        let edit = edit_message(
+            &request_event(),
+            text,
+            &names,
+            &[
+                "@alice:example.org".to_owned(),
+                "@bob:example.org".to_owned(),
+            ],
+            &["@alice:example.org".to_owned()],
+        );
+        let html = "✅ <a href=\"https://matrix.to/#/@bob:example.org\">Bob</a> takes over from <a href=\"https://matrix.to/#/@alice:example.org\">Alice A.</a>";
+        assert_eq!(
+            json(&edit),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "* ✅ Bob takes over from Alice A.",
+                "format": "org.matrix.custom.html",
+                "formatted_body": format!("* {html}"),
+                "m.mentions": { "user_ids": ["@bob:example.org"] },
+                "m.new_content": {
+                    "msgtype": "m.text",
+                    "body": "✅ Bob takes over from Alice A.",
+                    "format": "org.matrix.custom.html",
+                    "formatted_body": html,
+                    "m.mentions": { "user_ids": ["@alice:example.org", "@bob:example.org"] },
+                },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$request:example.org" },
+            })
+        );
+        // Nothing new to tell: an edit that pings nobody.
+        let quiet = edit_message(&request_event(), "⌛ Sorted.", &names, &[], &[]);
+        assert_eq!(json(&quiet)["m.mentions"], serde_json::json!({}));
+        assert_eq!(
+            json(&quiet)["m.new_content"]["m.mentions"],
+            serde_json::json!({})
+        );
+
+        // A short answer pings who reacted, as a reply.
+        let answer = reply_message(
+            &request_event(),
+            "@bob:example.org",
+            "🤷 That one is yours already.",
+        );
+        assert_eq!(
+            json(&answer),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "bob 🤷 That one is yours already.",
+                "format": "org.matrix.custom.html",
+                "formatted_body": "<a href=\"https://matrix.to/#/@bob:example.org\">bob</a> 🤷 That one is yours already.",
+                "m.mentions": { "user_ids": ["@bob:example.org"] },
+                "m.relates_to": { "m.in_reply_to": { "event_id": "$request:example.org" } },
+            })
+        );
+
+        // Nobody stepped in: the admins, pinged, as a reply to the request.
+        let admins = ["@admin:example.org".to_owned()];
+        let text = nudge_text(Some("Kitchen · Week 10"), &admins);
+        let nudge = nudge_message(&request_event(), &text, &names, &admins);
+        assert_eq!(
+            json(&nudge),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "👀 Still nobody for Kitchen · Week 10.\nadmin, can you sort it? (!plan assign)",
+                "format": "org.matrix.custom.html",
+                "formatted_body": "👀 Still nobody for <strong>Kitchen · Week 10</strong>.<br><a href=\"https://matrix.to/#/@admin:example.org\">admin</a>, can you sort it? (!plan assign)",
+                "m.mentions": { "user_ids": ["@admin:example.org"] },
+                "m.relates_to": { "m.in_reply_to": { "event_id": "$request:example.org" } },
+            })
+        );
     }
 }
