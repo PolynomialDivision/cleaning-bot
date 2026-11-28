@@ -48,7 +48,8 @@ pub fn intentional(mut content: RoomMessageEventContent) -> RoomMessageEventCont
     content
 }
 
-/// The old path's "notify nobody".
+/// The old path's "notify nobody", for tests that compare with it.
+#[cfg(test)]
 pub fn quiet(mut content: RoomMessageEventContent) -> RoomMessageEventContent {
     content.mentions = Some(Mentions::new());
     content

@@ -23,18 +23,14 @@
 
 use anyhow::Result;
 use mxbot_common::matrix_sdk::{
-    ruma::{
-        events::{
-            reaction::ReactionEventContent,
-            relation::Annotation,
-            room::message::{ReplacementMetadata, RoomMessageEventContent},
-            Mentions,
-        },
-        OwnedEventId, OwnedUserId, RoomId,
-    },
+    ruma::{OwnedEventId, OwnedUserId, RoomId},
     Room,
 };
-use mxbot_common::reaction;
+use mxbot_common::{
+    format::{Message, Notify},
+    reaction,
+    send::SendKey,
+};
 
 use crate::{
     analytics::DomainEvent,
@@ -518,15 +514,13 @@ pub async fn post_selector(
     };
     state.save(&ctx.state_path).await?;
     drop(state);
-    let content = format::intentional(format::mentionify(&selector.rendered));
-    let event_id = if first_welcome {
-        let txn = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, pending_key.as_bytes());
-        let txn: mxbot_common::matrix_sdk::ruma::OwnedTransactionId =
-            format!("welcome-{txn}").into();
-        mxbot_common::send::send_with_retry_txn(room, content, &txn).await?
+    let content = selector_message(&selector.rendered);
+    let key = if first_welcome {
+        SendKey::stored(welcome_txn(&pending_key))
     } else {
-        mxbot_common::send::send_with_retry(room, content).await?
+        SendKey::fresh()
     };
+    let event_id = mxbot_common::send::post(room, &content, &key).await?;
     let numbers = selector.group_ids.len();
     {
         let mut state = ctx.state.lock().await;
@@ -538,14 +532,32 @@ pub async fn post_selector(
         state.group_selectors.insert(event_id.to_string(), selector);
         state.save(&ctx.state_path).await?;
     }
-    for number in &NUMBERS[..numbers] {
-        let reaction =
-            ReactionEventContent::new(Annotation::new(event_id.clone(), (*number).to_owned()));
-        if let Err(e) = mxbot_common::send::send_with_retry(room, reaction).await {
+    let keys = &NUMBERS[..numbers];
+    let sent = reaction::buttons(room, &event_id, keys, &SendKey::fresh()).await;
+    for (number, result) in keys.iter().zip(sent) {
+        if let Err(e) = result {
             tracing::warn!("Failed to seed {number} on a group selector: {e}");
         }
     }
     Ok(())
+}
+
+/// The transaction ID of the first welcome of a user in a room (`pending_key`): sent again
+/// after a crash, it is the same and shows once.
+fn welcome_txn(pending_key: &str) -> String {
+    let txn = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, pending_key.as_bytes());
+    format!("welcome-{txn}")
+}
+
+/// A selector's `text`: it pings who it mentions (the one welcomed).
+fn selector_message(text: &str) -> Message {
+    format::message(text)
+}
+
+/// The edit of selector `id` to `text`: pings nobody (the one welcomed neither: the selector
+/// itself told them).
+fn selector_edit(id: &OwnedEventId, text: &str) -> Message {
+    format::message(text).edit(id, Notify::Nobody)
 }
 
 /// Take a tap's reaction away once it is saved, so the number can be
@@ -565,7 +577,7 @@ pub async fn consume_tap(room: &Room, reaction_id: &OwnedEventId, bot: &OwnedUse
         );
         return;
     }
-    if let Err(e) = room.redact(reaction_id, None, None).await {
+    if let Err(e) = mxbot_common::send::redact(room, reaction_id, None, &SendKey::fresh()).await {
         tracing::warn!("Failed to clear a group selector tap: {e}");
     }
 }
@@ -643,16 +655,8 @@ pub async fn refresh_selectors(ctx: &BotContext, room: &Room) {
         let Ok(event_id) = OwnedEventId::try_from(id.as_str()) else {
             continue;
         };
-        let already_mentioned = if selector.welcome {
-            OwnedUserId::try_from(selector.user_id.as_str())
-                .map(|u| Mentions::with_user_ids([u]))
-                .unwrap_or_default()
-        } else {
-            Mentions::new()
-        };
-        let edit: RoomMessageEventContent = format::quiet(format::mentionify(&text))
-            .make_replacement(ReplacementMetadata::new(event_id, Some(already_mentioned)));
-        match mxbot_common::send::send_with_retry(room, edit).await {
+        let edit = selector_edit(&event_id, &text);
+        match mxbot_common::send::post(room, &edit, &SendKey::fresh()).await {
             Ok(_) => {
                 let mut state = ctx.state.lock().await;
                 if let Some(s) = state.group_selectors.get_mut(&id) {
@@ -680,5 +684,59 @@ mod tests {
         assert_eq!(number_index("1\u{fe0f}\u{fe0f}\u{20e3}"), Some(0));
         assert_eq!(number_index("1"), None);
         assert_eq!(number_index("✅"), None);
+    }
+
+    // ── What a selector sends, pinned ────────────────────────────────────────
+
+    fn json(message: &Message) -> serde_json::Value {
+        message.to_json(None)
+    }
+
+    const WELCOME: &str = "👋 Welcome, @mia:example.org!\n1️⃣ ✅ **Kitchen**";
+    const WELCOME_HTML: &str = "👋 Welcome, <a href=\"https://matrix.to/#/@mia:example.org\">mia</a>!<br>1️⃣ ✅ <strong>Kitchen</strong>";
+
+    #[test]
+    fn a_selector_and_its_edits_notify_as_before() {
+        assert_eq!(
+            json(&selector_message(WELCOME)),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "👋 Welcome, mia!\n1️⃣ ✅ Kitchen",
+                "format": "org.matrix.custom.html",
+                "formatted_body": WELCOME_HTML,
+                "m.mentions": { "user_ids": ["@mia:example.org"] },
+            })
+        );
+        let id: OwnedEventId = "$selector:example.org".parse().unwrap();
+        let edit = selector_edit(&id, WELCOME);
+        assert_eq!(
+            json(&edit),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "* 👋 Welcome, mia!\n1️⃣ ✅ Kitchen",
+                "format": "org.matrix.custom.html",
+                "formatted_body": format!("* {WELCOME_HTML}"),
+                "m.mentions": {},
+                "m.new_content": {
+                    "msgtype": "m.text",
+                    "body": "👋 Welcome, mia!\n1️⃣ ✅ Kitchen",
+                    "format": "org.matrix.custom.html",
+                    "formatted_body": WELCOME_HTML,
+                    "m.mentions": {},
+                },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$selector:example.org" },
+            })
+        );
+    }
+
+    #[test]
+    fn a_welcome_keeps_its_transaction_id() {
+        let room = mxbot_common::matrix_sdk::ruma::room_id!("!cleaning:example.org");
+        assert_eq!(
+            SendKey::stored(welcome_txn("!cleaning:example.org|@mia:example.org"))
+                .txn_in(room)
+                .as_str(),
+            "welcome-a7f94bc0-5a3c-504b-b76f-1ce31eace39d"
+        );
     }
 }
