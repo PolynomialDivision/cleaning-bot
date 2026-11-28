@@ -13,17 +13,10 @@
 
 use anyhow::Result;
 use mxbot_common::matrix_sdk::{
-    ruma::{
-        events::{
-            reaction::ReactionEventContent,
-            relation::{Annotation, Reply},
-            room::message::{Relation, RoomMessageEventContent},
-        },
-        OwnedEventId, OwnedRoomId, OwnedUserId, UserId,
-    },
+    ruma::{OwnedEventId, OwnedRoomId, OwnedUserId, UserId},
     Client, Room,
 };
-use mxbot_common::reaction;
+use mxbot_common::{format::Message, reaction, send::SendKey};
 
 use crate::{format, BotContext};
 
@@ -77,16 +70,17 @@ pub fn board_text() -> String {
 
 /// Post a board in the cleaning room and seed its buttons.
 pub async fn post(ctx: &BotContext, room: &Room) -> Result<OwnedEventId> {
-    let content = format::intentional(format::mentionify(&board_text()));
-    let event_id = mxbot_common::send::send_with_retry(room, content).await?;
+    let event_id =
+        mxbot_common::send::post(room, &format::message(&board_text()), &SendKey::fresh()).await?;
     {
         let mut state = ctx.state.lock().await;
         state.help_boards.insert(event_id.to_string());
         state.save(&ctx.state_path).await?;
     }
-    for (emoji, _) in BUTTONS {
-        let reaction = ReactionEventContent::new(Annotation::new(event_id.clone(), emoji.into()));
-        if let Err(e) = mxbot_common::send::send_with_retry(room, reaction).await {
+    let keys = BUTTONS.map(|(emoji, _)| emoji);
+    let sent = reaction::buttons(room, &event_id, &keys, &SendKey::fresh()).await;
+    for (emoji, result) in keys.iter().zip(sent) {
+        if let Err(e) = result {
             tracing::warn!("Failed to seed {emoji} on the help board: {e}");
         }
     }
@@ -172,8 +166,8 @@ pub async fn run(
     };
     match private {
         Some(chat) => {
-            let content = format::intentional(format::mentionify(&text));
-            if let Err(e) = mxbot_common::send::send_with_retry(&chat, content).await {
+            let content = format::message(&text);
+            if let Err(e) = mxbot_common::send::post(&chat, &content, &SendKey::fresh()).await {
                 tracing::warn!("Failed to answer {user} privately: {e}");
             }
         }
@@ -183,7 +177,7 @@ pub async fn run(
 
 async fn answer(room: &Room, board: &OwnedEventId, user: &UserId, text: &str) {
     if let Err(e) =
-        mxbot_common::send::send_with_retry(room, answer_content(board, user, text)).await
+        mxbot_common::send::post(room, &answer_content(board, user, text), &SendKey::fresh()).await
     {
         tracing::warn!("Failed to answer a help board tap: {e}");
     }
@@ -191,10 +185,8 @@ async fn answer(room: &Room, board: &OwnedEventId, user: &UserId, text: &str) {
 
 /// `text` for `user`, as a reply to the board: addressed to them, so they
 /// see it's theirs.
-fn answer_content(board: &OwnedEventId, user: &UserId, text: &str) -> RoomMessageEventContent {
-    let mut content = format::intentional(format::mentionify(&format!("{user}\n{text}")));
-    content.relates_to = Some(Relation::Reply(Reply::with_event_id(board.clone())));
-    content
+fn answer_content(board: &OwnedEventId, user: &UserId, text: &str) -> Message {
+    format::message(&format!("{user}\n{text}")).reply_to(board)
 }
 
 /// The verified private chat with `user`, if there is one: one the bot
@@ -227,10 +219,10 @@ pub async fn private_chat(ctx: &BotContext, client: &Client, user: &OwnedUserId)
 /// them to a new encrypted one (greeted once they join, `greet_on_join`).
 async fn open_private_chat(ctx: &BotContext, client: &Client, user: &OwnedUserId) -> Result<()> {
     if let Some(chat) = private_chat(ctx, client, user).await {
-        let content = format::intentional(format::mentionify(
+        let content = format::message(
             "👋 Here I am! Ask me anything you'd ask in the cleaning room:\n!next · !plan · !mygroups · !done · !ical",
-        ));
-        mxbot_common::send::send_with_retry(&chat, content).await?;
+        );
+        mxbot_common::send::post(&chat, &content, &SendKey::fresh()).await?;
         return Ok(());
     }
     invite_to_private_chat(ctx, client, user).await
@@ -303,8 +295,8 @@ pub async fn greet_on_join(ctx: &BotContext, room: &Room, user: &OwnedUserId) {
             return;
         }
     }
-    let hello = format::intentional(format::mentionify(&private_hello()));
-    if let Err(e) = mxbot_common::send::send_with_retry(room, hello).await {
+    let hello = format::message(&private_hello());
+    if let Err(e) = mxbot_common::send::post(room, &hello, &SendKey::fresh()).await {
         tracing::warn!("Failed to greet {user} privately: {e}");
         return;
     }
@@ -324,6 +316,7 @@ fn private_hello() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mxbot_common::matrix_sdk::ruma::events::room::message::Relation;
 
     #[test]
     fn every_button_is_on_the_board_and_found_with_or_without_fe0f() {
@@ -343,7 +336,8 @@ mod tests {
     fn an_answer_on_the_board_is_addressed_to_whoever_tapped() {
         use mxbot_common::matrix_sdk::ruma::{owned_event_id, user_id};
         let board = owned_event_id!("$board");
-        let content = answer_content(&board, user_id!("@mia:example.org"), "📅 Your next turns");
+        let content =
+            answer_content(&board, user_id!("@mia:example.org"), "📅 Your next turns").render(None);
         assert!(matches!(
             &content.relates_to,
             Some(Relation::Reply(reply)) if reply.in_reply_to.event_id == board
@@ -356,5 +350,36 @@ mod tests {
             .map(|u| u.to_string())
             .collect();
         assert_eq!(ids, ["@mia:example.org"]);
+    }
+
+    #[test]
+    fn what_the_board_sends_is_pinned() {
+        use mxbot_common::matrix_sdk::ruma::{owned_event_id, user_id};
+        let json = |m: &Message| m.to_json(None);
+        let answer = answer_content(
+            &owned_event_id!("$board:example.org"),
+            user_id!("@mia:example.org"),
+            "📅 **Your next turns**",
+        );
+        assert_eq!(
+            json(&answer),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "mia\n📅 Your next turns",
+                "format": "org.matrix.custom.html",
+                "formatted_body": "<a href=\"https://matrix.to/#/@mia:example.org\">mia</a><br>📅 <strong>Your next turns</strong>",
+                "m.mentions": { "user_ids": ["@mia:example.org"] },
+                "m.relates_to": { "m.in_reply_to": { "event_id": "$board:example.org" } },
+            })
+        );
+        let board = json(&format::message(&board_text()));
+        assert_eq!(board["m.mentions"], serde_json::json!({}));
+        assert!(board["formatted_body"]
+            .as_str()
+            .unwrap()
+            .starts_with("🧹 <strong>Cleaning bot</strong><br>📌 The plan is pinned up top"));
+        let hello = json(&format::message(&private_hello()));
+        assert_eq!(hello["m.mentions"], serde_json::json!({}));
+        assert_eq!(hello["body"], private_hello());
     }
 }
