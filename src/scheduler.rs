@@ -1,21 +1,16 @@
 use chrono::{Datelike, Timelike};
 use matrix_sdk::{
-    ruma::{
-        events::{
-            reaction::ReactionEventContent,
-            relation::Annotation,
-            room::{
-                message::{ReplacementMetadata, RoomMessageEventContent},
-                pinned_events::RoomPinnedEventsEventContent,
-            },
-            Mentions,
-        },
-        OwnedEventId, OwnedTransactionId, OwnedUserId, TransactionId,
-    },
+    ruma::{OwnedEventId, OwnedTransactionId, OwnedUserId},
     Client, Room,
 };
-use mxbot_common::{matrix_sdk, supervise::Alive};
-use std::collections::HashSet;
+use mxbot_common::{
+    format::{Message, Notify},
+    matrix_sdk,
+    pins::{PinOutcome, Pins},
+    send::SendKey,
+    supervise::Alive,
+};
+use std::collections::BTreeSet;
 use tracing::{error, info, warn};
 
 use crate::{
@@ -30,14 +25,26 @@ pub(crate) async fn mention_message(
     text: &str,
     mention_mxids: &[String],
     room: &Room,
-) -> RoomMessageEventContent {
-    let parsed: Vec<OwnedUserId> = mention_mxids
+) -> Message {
+    let names = crate::names::labels(ctx, room, &crate::format::extract_mxids(text)).await;
+    crate::format::addressed(text, &names, mention_mxids)
+}
+
+/// The transaction ID of the weekly plan of `year`/`week`: posted once, also across a restart
+/// or an update in the middle of the week.
+fn plan_txn(year: i32, week: u32) -> OwnedTransactionId {
+    format!("weekly-{year}-{week}").into()
+}
+
+/// The transaction ID of the `kind` reminder of `turns`: the same reminder, retried after a
+/// crash, is sent only once, but a later one the same day (other turns) is a new message.
+fn reminder_txn(kind: &ReminderKind, turns: &[(CleaningGroup, Turn)]) -> String {
+    let covered: Vec<String> = turns
         .iter()
-        .filter_map(|s| s.parse().ok())
+        .map(|(g, t)| format!("{}:{}:{}:{}", g.id, t.year, t.week, t.shift))
         .collect();
-    let mut content = crate::names::mentionify(ctx, text, room).await;
-    content.mentions = Some(Mentions::with_user_ids(parsed));
-    content
+    let txn = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, covered.join(",").as_bytes());
+    format!("reminder-{kind:?}-{txn}")
 }
 
 /// The buttons under the plan: ✅ done, 🆘 can't make it, 🙋 take one over.
@@ -52,9 +59,9 @@ const REMINDER_BUTTONS: [&str; 2] = ["✅", crate::trades::ASK];
 
 /// Put `keys` under `event_id` as reactions to tap.
 async fn seed_buttons(room: &Room, event_id: &OwnedEventId, keys: &[&str]) {
-    for &key in keys {
-        let button = ReactionEventContent::new(Annotation::new(event_id.clone(), key.to_owned()));
-        if let Err(e) = mxbot_common::send::send_with_retry(room, button).await {
+    let sent = mxbot_common::reaction::buttons(room, event_id, keys, &SendKey::fresh()).await;
+    for (key, result) in keys.iter().zip(sent) {
+        if let Err(e) = result {
             warn!("Failed to seed {key} under {event_id}: {e}");
         }
     }
@@ -150,13 +157,10 @@ async fn edit_plan(ctx: &BotContext, room: &Room, year: i32, week: u32) {
         (eid, plan, mentioned)
     };
 
-    let content = mention_message(ctx, &plan.text, &plan.mxids, room)
+    let edit = mention_message(ctx, &plan.text, &plan.mxids, room)
         .await
-        .make_replacement(ReplacementMetadata::new(
-            canonical_eid.clone(),
-            already_mentioned,
-        ));
-    match mxbot_common::send::send_with_retry(room, content).await {
+        .edit(&canonical_eid, already_mentioned);
+    match mxbot_common::send::post(room, &edit, &SendKey::fresh()).await {
         Ok(_) => {
             if let Err(e) =
                 register_weekly_plan_message(ctx, year, week, &plan, &canonical_eid).await
@@ -189,23 +193,23 @@ fn plan_has_turns(state: &crate::state::State, year: i32, week: u32) -> bool {
 }
 
 /// The mentions a plan message rendered from `text` carried.
-fn previous_mentions(text: &str) -> Mentions {
-    Mentions::with_user_ids(
-        crate::format::extract_mxids(text)
-            .into_iter()
-            .filter_map(|m| m.parse::<OwnedUserId>().ok()),
-    )
+fn previous_mentions(text: &str) -> BTreeSet<OwnedUserId> {
+    crate::format::extract_mxids(text)
+        .into_iter()
+        .filter_map(|m| m.parse::<OwnedUserId>().ok())
+        .collect()
 }
 
 /// Who an edit of the plan doesn't notify again: everyone the `previous`
 /// text mentioned, and whoever a change notice is still to tell about a
-/// slot the plan shows (`notices::notice_pending`). `None`: everyone.
+/// slot the plan shows (`notices::notice_pending`). [`Notify::Everyone`] for a plan the bot
+/// has no earlier text of.
 fn edit_mentions(
     state: &crate::state::State,
     previous: Option<&str>,
     shown: &[ShownSlot],
     today: chrono::NaiveDate,
-) -> Option<Mentions> {
+) -> Notify {
     // Not pinged by the edit: whom a change notice is still to tell, and who
     // knows already (they did it, or a swap or takeover message told them).
     let pending: Vec<OwnedUserId> = shown
@@ -214,11 +218,11 @@ fn edit_mentions(
         .filter_map(|s| s.mxid.as_ref()?.parse().ok())
         .collect();
     if previous.is_none() && pending.is_empty() {
-        return None;
+        return Notify::Everyone;
     }
-    let mut mentions = previous.map(previous_mentions).unwrap_or_default();
-    mentions.user_ids.extend(pending);
-    Some(mentions)
+    let mut before = previous.map(previous_mentions).unwrap_or_default();
+    before.extend(pending);
+    Notify::only_new(before)
 }
 
 /// Record `plan` as the canonical, rendered plan message for `(year, week)`:
@@ -324,11 +328,11 @@ async fn tick(ctx: &BotContext, client: &Client) -> anyhow::Result<()> {
         .then(|| render_weekly_plan(&state, year, week, &plan_groups(&state, year, week)))
     };
     if let Some(plan) = plan {
-        let txn: OwnedTransactionId = format!("weekly-{year}-{week}").into();
-        let plan_eid = mxbot_common::send::send_with_retry_txn(
+        let txn = plan_txn(year, week);
+        let plan_eid = mxbot_common::send::post(
             &room,
-            mention_message(ctx, &plan.text, &plan.mxids, &room).await,
-            &txn,
+            &mention_message(ctx, &plan.text, &plan.mxids, &room).await,
+            &SendKey::stored(txn),
         )
         .await
         .map_err(|e| anyhow::anyhow!("send failed: {e}"))?;
@@ -361,23 +365,9 @@ async fn tick(ctx: &BotContext, client: &Client) -> anyhow::Result<()> {
             ReminderKind::Initial => ReminderNote::StartsToday,
             _ => ReminderNote::EndsToday,
         };
-        // The same reminder, retried after a crash, is sent only once,
-        // but a later one the same day (other turns) is a new message.
-        let covered: Vec<String> = turns
-            .iter()
-            .map(|(g, t)| format!("{}:{}:{}:{}", g.id, t.year, t.week, t.shift))
-            .collect();
-        let txn = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, covered.join(",").as_bytes());
+        let txn = reminder_txn(&kind, &turns);
         let turn_ids = turns.iter().map(|(g, t)| (g.id.clone(), t.shift)).collect();
-        send_reminder(
-            ctx,
-            &room,
-            note,
-            (year, week),
-            turn_ids,
-            Some(format!("reminder-{kind:?}-{txn}")),
-        )
-        .await?;
+        send_reminder(ctx, &room, note, (year, week), turn_ids, Some(txn)).await?;
         let mut state = ctx.state.lock().await;
         for (group, turn) in &turns {
             state.mark_reminder_sent(&group.id, turn.year, turn.week, turn.shift, kind.clone());
@@ -482,9 +472,10 @@ pub(crate) async fn announce_weekly_plan(
     };
 
     // ── Phase 2: send message (no lock held) ─────────────────────────────────
-    let new_eid = mxbot_common::send::send_with_retry(
+    let new_eid = mxbot_common::send::post(
         room,
-        mention_message(ctx, &plan.text, &plan.mxids, room).await,
+        &mention_message(ctx, &plan.text, &plan.mxids, room).await,
+        &SendKey::fresh(),
     )
     .await
     .map_err(|e| anyhow::anyhow!("announce send failed: {e}"))?;
@@ -509,73 +500,51 @@ pub(crate) async fn announce_weekly_plan(
 /// Messages people pinned stay.
 ///
 /// Sent as one `m.room.pinned_events` event, computed from the list as the
-/// server has it now. (`Room::pin_event`/`unpin_event` each start from the
+/// server has it now (`pins::apply`). (`Room::pin_event`/`unpin_event` each start from the
 /// locally cached list, which sync hasn't updated between two calls: a loop
 /// of them wrote the earlier pins back, and old plans piled up.)
 pub(crate) async fn pin_weekly_plan(ctx: &BotContext, room: &Room, plan: Option<&OwnedEventId>) {
-    let pinned = match room.load_pinned_events().await {
-        Ok(pinned) => pinned.unwrap_or_default(),
-        Err(e) => {
-            warn!("Pins: could not read the pinned messages: {e}");
-            return;
-        }
-    };
-    let known: HashSet<String> = {
+    let known: Vec<OwnedEventId> = {
         let state = ctx.state.lock().await;
         state
             .weekly_plan_canonical
             .values()
-            .cloned()
-            .chain(state.weekly_plan_event_ids.keys().cloned())
-            .chain(state.reminder_messages.keys().cloned())
+            .chain(state.weekly_plan_event_ids.keys())
+            .chain(state.reminder_messages.keys())
+            .filter_map(|id| id.parse().ok())
             .collect()
     };
-    let mut bots = HashSet::new();
-    for id in &pinned {
-        if Some(id) != plan && (known.contains(id.as_str()) || is_own_or_gone(room, id).await) {
-            bots.insert(id.clone());
-        }
-    }
-    let wanted = wanted_pins(&pinned, plan, &bots);
-    if wanted == pinned {
-        return;
-    }
-    let content = RoomPinnedEventsEventContent::new(wanted);
-    match room.send_state_event(content).await {
-        Ok(_) => info!("Pins: {} unpinned, plan pinned", bots.len()),
+    match mxbot_common::pins::apply(room, &plan_pins(&known, plan)).await {
+        Ok(PinOutcome::Changed(_)) => info!("Pins: the bot's other messages unpinned, plan pinned"),
+        Ok(PinOutcome::Unchanged) => {}
+        Ok(PinOutcome::Forbidden) => warn!("Pins: not allowed to change the pinned messages"),
         Err(e) => warn!("Pins: could not update the pinned messages: {e}"),
     }
 }
 
-/// Whether pinned `id` is the bot's own message, or no longer exists, so
-/// the pin shows nothing anyway. When unsure (a network error), no.
-async fn is_own_or_gone(room: &Room, id: &OwnedEventId) -> bool {
-    match room.event(id, None).await {
-        Ok(event) => event
-            .kind
-            .raw()
-            .deserialize_as::<serde_json::Value>()
-            .is_ok_and(|v| v["sender"].as_str() == room.client().user_id().map(|u| u.as_str())),
-        Err(e) => {
-            use matrix_sdk::ruma::api::error::ErrorKind;
-            matches!(e.client_api_error_kind(), Some(ErrorKind::NotFound))
-        }
+/// The change that leaves `plan` the bot's only pin: its `known` messages and every other one
+/// it sent (or that is gone) unpinned, `plan` last (newest). When unsure whose a pin is (a
+/// network error), it stays.
+fn plan_pins(known: &[OwnedEventId], plan: Option<&OwnedEventId>) -> Pins {
+    let change = Pins::new()
+        .unpin(known.iter().map(|id| &**id))
+        .unpin_own()
+        .unpin_gone();
+    match plan {
+        Some(plan) => change.pin(plan),
+        None => change,
     }
 }
 
-/// The pinned list without the bot's messages, `plan` last (newest).
+/// The pinned list without the bot's messages (`bots`), `plan` last (newest): what
+/// `pins::apply` makes of [`plan_pins`].
+#[cfg(test)]
 fn wanted_pins(
     pinned: &[OwnedEventId],
     plan: Option<&OwnedEventId>,
-    bots: &HashSet<OwnedEventId>,
+    bots: &std::collections::HashSet<OwnedEventId>,
 ) -> Vec<OwnedEventId> {
-    let mut wanted: Vec<OwnedEventId> = pinned
-        .iter()
-        .filter(|id| !bots.contains(*id) && Some(*id) != plan)
-        .cloned()
-        .collect();
-    wanted.extend(plan.cloned());
-    wanted
+    plan_pins(&[], plan).merge(pinned, bots)
 }
 
 /// On startup: only the newest plan (this week's, or the last one before
@@ -618,17 +587,14 @@ pub(crate) async fn send_reminder(
     let Some((text, mxids)) = rendered else {
         return Ok(None);
     };
-    let txn: OwnedTransactionId = match txn_id {
-        Some(txn_id) => txn_id.into(),
-        None => TransactionId::new(),
+    let key = match txn_id {
+        Some(txn_id) => SendKey::stored(txn_id),
+        None => SendKey::fresh(),
     };
-    let event_id = mxbot_common::send::send_with_retry_txn(
-        room,
-        mention_message(ctx, &text, &mxids, room).await,
-        &txn,
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("send failed: {e}"))?;
+    let event_id =
+        mxbot_common::send::post(room, &mention_message(ctx, &text, &mxids, room).await, &key)
+            .await
+            .map_err(|e| anyhow::anyhow!("send failed: {e}"))?;
     {
         let mut state = ctx.state.lock().await;
         let now = current_iso_week();
@@ -736,9 +702,10 @@ async fn refresh_reminders(ctx: &BotContext, room: &Room, year: i32, week: u32) 
         let Ok(event_id) = id.parse::<OwnedEventId>() else {
             continue;
         };
-        let edit = crate::format::quiet(mention_message(ctx, &text, &[], room).await)
-            .make_replacement(ReplacementMetadata::new(event_id, None));
-        match mxbot_common::send::send_with_retry(room, edit).await {
+        let edit = mention_message(ctx, &text, &[], room)
+            .await
+            .edit(&event_id, Notify::Nobody);
+        match mxbot_common::send::post(room, &edit, &SendKey::fresh()).await {
             Ok(_) => {
                 let mut state = ctx.state.lock().await;
                 if let Some(r) = state.reminder_messages.get_mut(&id) {
@@ -1009,7 +976,7 @@ pub async fn reconcile_on_startup(ctx: &BotContext, client: &Client) {
         render_weekly_plan(&state, year, week, &plan_groups(&state, year, week))
     };
     let expected_content = mention_message(ctx, &plan.text, &plan.mxids, &room).await;
-    let expected_effective_body = expected_content.body().to_owned();
+    let expected_effective_body = expected_content.render(None).body().to_owned();
 
     // What Matrix is *actually, currently* showing: following any edit,
     // not just the original send.
@@ -1064,11 +1031,8 @@ pub async fn reconcile_on_startup(ctx: &BotContext, client: &Client) {
                     crate::state::today(),
                 )
             };
-            let content = expected_content.make_replacement(ReplacementMetadata::new(
-                event_id.clone(),
-                already_mentioned,
-            ));
-            match mxbot_common::send::send_with_retry(&room, content).await {
+            let edit = expected_content.edit(&event_id, already_mentioned);
+            match mxbot_common::send::post(&room, &edit, &SendKey::fresh()).await {
                 Ok(_) => {
                     match register_weekly_plan_message(ctx, year, week, &plan, &event_id).await {
                         Ok(()) => {
@@ -1086,7 +1050,7 @@ pub async fn reconcile_on_startup(ctx: &BotContext, client: &Client) {
             warn!(
                 "Reconcile: stored plan event for {week_key} is missing/inaccessible, recreating"
             );
-            match mxbot_common::send::send_with_retry(&room, expected_content).await {
+            match mxbot_common::send::post(&room, &expected_content, &SendKey::fresh()).await {
                 Ok(new_eid) => {
                     match register_weekly_plan_message(ctx, year, week, &plan, &new_eid).await {
                         Ok(()) => {
@@ -1352,8 +1316,8 @@ mod tests {
         domain::{CleaningGroup, Person, SlotAssignment},
         state::{Absence, State},
     };
-    use matrix_sdk::ruma::events::room::message::Relation;
-    use std::collections::HashMap;
+    use matrix_sdk::ruma::events::room::message::{Relation, RoomMessageEventContent};
+    use std::collections::{HashMap, HashSet};
 
     #[test]
     fn only_the_newest_plan_stays_pinned_of_the_bots_messages() {
@@ -1974,10 +1938,12 @@ mod tests {
         // both pills, but only Erin gets a notification.
         let before = "🧹 Week 10\n⬜ @dave:example.org";
         let after = "🧹 Week 10\n✅ @dave:example.org\n⬜ @erin:example.org";
-        let edit = crate::format::mentionify(after).make_replacement(ReplacementMetadata::new(
-            plan1_event_id(),
-            Some(previous_mentions(before)),
-        ));
+        let edit = crate::format::message(after)
+            .edit(
+                &plan1_event_id(),
+                Notify::only_new(previous_mentions(before)),
+            )
+            .render(None);
         let notified = edit.mentions.expect("the edit carries mentions");
         assert_eq!(
             notified.user_ids.into_iter().collect::<Vec<_>>(),
@@ -2539,8 +2505,9 @@ mod tests {
             .person_id = Some(bob.clone());
         let after = render_weekly_plan(&state, this.0, this.1, &groups);
         let mentioned = edit_mentions(&state, Some(&before.text), &after.shown, today);
-        let edit = crate::format::mentionify(&after.text)
-            .make_replacement(ReplacementMetadata::new(plan1_event_id(), mentioned));
+        let edit = crate::format::message(&after.text)
+            .edit(&plan1_event_id(), mentioned)
+            .render(None);
         assert!(edit.mentions.unwrap().user_ids.is_empty());
         record_shown(&mut state, &after.shown, today);
         assert_eq!(
@@ -2559,11 +2526,15 @@ mod tests {
         // herself: the edit doesn't ping her again.
         state.mark_told(&kitchen.id, 0, next_kitchen, Some(&bob));
         let mentioned = edit_mentions(&state, Some(&before.text), &after.shown, today);
-        let edit = crate::format::mentionify(&after.text)
-            .make_replacement(ReplacementMetadata::new(plan1_event_id(), mentioned));
+        let edit = crate::format::message(&after.text)
+            .edit(&plan1_event_id(), mentioned)
+            .render(None);
         assert!(edit.mentions.unwrap().user_ids.is_empty());
         // A first post (no earlier text) mentions everyone.
-        assert!(edit_mentions(&state, None, &after.shown, today).is_none());
+        assert_eq!(
+            edit_mentions(&state, None, &after.shown, today),
+            Notify::Everyone
+        );
     }
 
     /// Kitchen (whole weeks: Alice) and Bath (Mon–Wed, Thu–Sat: Bob), week
@@ -2646,5 +2617,127 @@ mod tests {
         let kitchen = state.cleaning_groups[0].id.clone();
         state.mark_reminder_sent(&kitchen, 2024, 10, 0, last.clone());
         assert!(turns_to_remind(&state, day(10), &last, 5).is_empty());
+    }
+
+    // ── What the scheduler sends, pinned ─────────────────────────────────────
+
+    fn json(message: &Message) -> serde_json::Value {
+        message.to_json(None)
+    }
+
+    fn plan_names() -> HashMap<String, String> {
+        HashMap::from([
+            ("@dave:example.org".to_owned(), "Dave D.".to_owned()),
+            ("@erin:example.org".to_owned(), "Erin".to_owned()),
+        ])
+    }
+
+    const PLAN: &str =
+        "🧹 **Week 10**\n✅ @dave:example.org · Kitchen\n⬜ @erin:example.org · Bath";
+
+    const PLAN_HTML: &str = "🧹 <strong>Week 10</strong><br>✅ <a href=\"https://matrix.to/#/@dave:example.org\">Dave D.</a> · Kitchen<br>⬜ <a href=\"https://matrix.to/#/@erin:example.org\">Erin</a> · Bath";
+
+    #[test]
+    fn a_plan_or_reminder_notifies_exactly_who_it_is_meant_for() {
+        let names = plan_names();
+        let notify = ["@erin:example.org".to_owned()];
+        let post = crate::format::addressed(PLAN, &names, &notify);
+        assert_eq!(
+            json(&post),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "🧹 Week 10\n✅ Dave D. · Kitchen\n⬜ Erin · Bath",
+                "format": "org.matrix.custom.html",
+                "formatted_body": PLAN_HTML,
+                "m.mentions": { "user_ids": ["@erin:example.org"] },
+            })
+        );
+        // Nobody to tell (a notice about someone who moved out): empty, not missing.
+        let nobody = crate::format::addressed("🔄 Kitchen: Alice ➡️ Bob", &names, &[]);
+        assert_eq!(
+            json(&nobody),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "🔄 Kitchen: Alice ➡️ Bob",
+                "m.mentions": {},
+            })
+        );
+    }
+
+    #[test]
+    fn plan_and_reminder_edits_notify_as_before() {
+        let names = plan_names();
+        let all = [
+            "@dave:example.org".to_owned(),
+            "@erin:example.org".to_owned(),
+        ];
+        let new_content = serde_json::json!({
+            "msgtype": "m.text",
+            "body": "🧹 Week 10\n✅ Dave D. · Kitchen\n⬜ Erin · Bath",
+            "format": "org.matrix.custom.html",
+            "formatted_body": PLAN_HTML,
+            "m.mentions": { "user_ids": ["@dave:example.org", "@erin:example.org"] },
+        });
+        // A plan edit: only who is new on it (Erin); Dave was there before.
+        let edit = crate::format::addressed(PLAN, &names, &all).edit(
+            &plan1_event_id(),
+            Notify::only_new(previous_mentions("⬜ @dave:example.org")),
+        );
+        assert_eq!(
+            json(&edit),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "* 🧹 Week 10\n✅ Dave D. · Kitchen\n⬜ Erin · Bath",
+                "format": "org.matrix.custom.html",
+                "formatted_body": format!("* {PLAN_HTML}"),
+                "m.mentions": { "user_ids": ["@erin:example.org"] },
+                "m.new_content": new_content,
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$plan1:example.org" },
+            })
+        );
+        // The first edit of a plan the bot has no text of: everyone again.
+        let edit =
+            crate::format::addressed(PLAN, &names, &all).edit(&plan1_event_id(), Notify::Everyone);
+        assert_eq!(
+            json(&edit)["m.mentions"],
+            serde_json::json!({ "user_ids": ["@dave:example.org", "@erin:example.org"] })
+        );
+        assert_eq!(json(&edit)["m.new_content"], new_content);
+        // A reminder brought up to date: nobody, in the new content too, pills kept.
+        let edit =
+            crate::format::addressed(PLAN, &names, &[]).edit(&plan1_event_id(), Notify::Nobody);
+        let edit = json(&edit);
+        assert_eq!(edit["m.mentions"], serde_json::json!({}));
+        assert_eq!(edit["m.new_content"]["m.mentions"], serde_json::json!({}));
+        assert_eq!(edit["m.new_content"]["formatted_body"], PLAN_HTML);
+    }
+
+    #[test]
+    fn scheduled_sends_keep_their_transaction_ids() {
+        let mut kitchen = CleaningGroup::new("Kitchen");
+        kitchen.id = "kitchen".into();
+        let mut bath = CleaningGroup::new("Bath");
+        bath.id = "bath".into();
+        let room = matrix_sdk::ruma::room_id!("!cleaning:example.org");
+        assert_eq!(
+            SendKey::stored(plan_txn(2026, 9)).txn_in(room).as_str(),
+            "weekly-2026-9"
+        );
+        let turns = vec![
+            (kitchen.clone(), Turn::new(2026, 9, 0)),
+            (bath.clone(), Turn::new(2026, 9, 1)),
+        ];
+        assert_eq!(
+            SendKey::stored(reminder_txn(&ReminderKind::Initial, &turns))
+                .txn_in(room)
+                .as_str(),
+            "reminder-Initial-878667b1-cb77-5789-bd01-f0ccee047f9c"
+        );
+        assert_eq!(
+            SendKey::stored(reminder_txn(&ReminderKind::Final, &turns[..1]))
+                .txn_in(room)
+                .as_str(),
+            "reminder-Final-b3e87ce3-f617-5927-99fe-5e7a3077259f"
+        );
     }
 }

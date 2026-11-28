@@ -1,5 +1,4 @@
-//! Message formatting. Mention pills and markup are shared fleet-wide via
-//! `mxbot_common::format`.
+//! Message formatting, on the fleet's outbound port (`mxbot_common::format`).
 //!
 //! Two ways to show a Matrix user, both rendered as a user pill:
 //!   * `@user:server` (`view::mention`). A pill *and* an `m.mentions`
@@ -7,23 +6,50 @@
 //!     plan, reminders, swap requests).
 //!   * `[name](https://matrix.to/#/@user:server)` (`view::user_link`). The
 //!     same pill, no `m.mentions` entry: notifies nobody. For read-only views.
+//!
+//! The texts are the bot's own markup ([`Text::trusted_markup`]). A value from outside (a
+//! display name, what someone typed) goes in through [`literal`]: shown as it is.
+//!
+//! `m.mentions` is always set, even empty: an event without it falls back to the legacy push
+//! rules, which highlight anyone whose display name or username merely appears in the body.
+//! The names in a plan, say.
 
-use mxbot_common::matrix_sdk::ruma::events::{room::message::RoomMessageEventContent, Mentions};
+use std::collections::HashMap;
+
+use mxbot_common::matrix_sdk::ruma::{
+    events::{room::message::RoomMessageEventContent, Mentions},
+    OwnedUserId,
+};
 
 // Display names: `crate::names` (room member, global profile, stored name).
-pub use mxbot_common::format::{extract_mxids, mentionify, mentionify_with_names};
+pub use mxbot_common::format::{extract_mxids, Message, Text};
+// The old path, until every send is on the port.
+pub use mxbot_common::format::{mentionify, mentionify_with_names};
 
-/// Notify exactly who `content` mentions. Nobody when it has no `@mxid`
-/// pills. `m.mentions` is always set, even empty: an event without it falls
-/// back to the legacy push rules, which highlight anyone whose display name
-/// or username merely appears in the body. The names in a plan, say.
+/// `text` (the bot's markup) as a message: notifies exactly who it mentions with `@user:server`.
+#[cfg(test)]
+pub fn message(text: &str) -> Message {
+    Message::text(Text::new().trusted_markup(text))
+}
+
+/// [`message`] with its pills labelled by `names` (Matrix ID → display name).
+pub fn named(text: &str, names: &HashMap<String, String>) -> Message {
+    Message::text(Text::new().trusted_markup(text).names(names))
+}
+
+/// `text` with its pills labelled by `names`, notifying exactly `notify` (Matrix IDs; not
+/// everyone it shows: a plan names people who are done too).
+pub fn addressed(text: &str, names: &HashMap<String, String>, notify: &[String]) -> Message {
+    named(text, names).notify_only(notify.iter().filter_map(|s| s.parse::<OwnedUserId>().ok()))
+}
+
+/// The old path's "notify exactly who `content` mentions".
 pub fn intentional(mut content: RoomMessageEventContent) -> RoomMessageEventContent {
     content.mentions.get_or_insert_with(Mentions::new);
     content
 }
 
-/// Notify nobody, whoever `content` mentions, for edits that only bring a
-/// message up to date (a group selector after a tap).
+/// The old path's "notify nobody".
 pub fn quiet(mut content: RoomMessageEventContent) -> RoomMessageEventContent {
     content.mentions = Some(Mentions::new());
     content

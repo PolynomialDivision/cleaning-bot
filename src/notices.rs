@@ -280,8 +280,8 @@ pub(crate) async fn run(
         let txn = notice_txn(&state, &scan.changes);
         (scan.changes, text, mxids, txn)
     };
-    let content = crate::scheduler::mention_message(ctx, &text, &mxids, room).await;
-    mxbot_common::send::send_with_retry_txn(room, content, &txn)
+    let notice = crate::scheduler::mention_message(ctx, &text, &mxids, room).await;
+    mxbot_common::send::post(room, &notice, &mxbot_common::send::SendKey::stored(txn))
         .await
         .map_err(|e| anyhow::anyhow!("send failed: {e}"))?;
     let mut state = ctx.state.lock().await;
@@ -633,6 +633,26 @@ mod tests {
             notice_txn(&state, &again),
             told,
             "the homeserver would answer with the first notice and post nothing"
+        );
+    }
+
+    #[test]
+    fn a_notice_keeps_its_transaction_id() {
+        let mut state = State::default();
+        state.notices_sent = 3;
+        let changes = [Change {
+            group_id: "kitchen".into(),
+            slot_index: 0,
+            turn: Turn::new(2026, 42, 0),
+            now: Some("bob".into()),
+            was: Some("alice".into()),
+        }];
+        let room = matrix_sdk::ruma::room_id!("!cleaning:example.org");
+        assert_eq!(
+            mxbot_common::send::SendKey::stored(notice_txn(&state, &changes))
+                .txn_in(room)
+                .as_str(),
+            "notice-bf7ec0c9-a068-5016-aafe-75eac85498bf-3"
         );
     }
 }
