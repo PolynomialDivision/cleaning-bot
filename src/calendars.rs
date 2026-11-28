@@ -717,8 +717,9 @@ async fn tell(
         let Some(chat) = crate::help_board::private_chat(ctx, client, &account).await else {
             continue;
         };
-        let content = crate::format::intentional(crate::format::mentionify(&text));
-        match mxbot_common::send::send_with_retry(&chat, content).await {
+        let content = crate::format::message(&text);
+        match mxbot_common::send::post(&chat, &content, &mxbot_common::send::SendKey::fresh()).await
+        {
             Ok(_) => return true,
             Err(e) => warn!("Calendars: telling {account}: {e}"),
         }

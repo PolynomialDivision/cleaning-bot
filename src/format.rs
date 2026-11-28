@@ -16,19 +16,24 @@
 
 use std::collections::HashMap;
 
-use mxbot_common::matrix_sdk::ruma::{
-    events::{room::message::RoomMessageEventContent, Mentions},
-    OwnedUserId,
-};
+#[cfg(test)]
+use mxbot_common::matrix_sdk::ruma::events::Mentions;
+use mxbot_common::matrix_sdk::ruma::{events::room::message::RoomMessageEventContent, OwnedUserId};
 
 // Display names: `crate::names` (room member, global profile, stored name).
 pub use mxbot_common::format::{extract_mxids, Message, Text};
-// The old path, until every send is on the port.
+// The old path, kept for tests that compare with it.
+#[cfg(test)]
 pub use mxbot_common::format::{mentionify, mentionify_with_names};
 
 /// `text` (the bot's markup) as a message: notifies exactly who it mentions with `@user:server`.
 pub fn message(text: &str) -> Message {
     Message::text(Text::new().trusted_markup(text))
+}
+
+/// [`message`] as event content: a command's answer, sent by whoever handles the command.
+pub fn content(text: &str) -> RoomMessageEventContent {
+    message(text).render(None)
 }
 
 /// [`message`] with its pills labelled by `names` (Matrix ID → display name).
@@ -42,7 +47,8 @@ pub fn addressed(text: &str, names: &HashMap<String, String>, notify: &[String])
     named(text, names).notify_only(notify.iter().filter_map(|s| s.parse::<OwnedUserId>().ok()))
 }
 
-/// The old path's "notify exactly who `content` mentions".
+/// The old path's "notify exactly who `content` mentions", for tests that compare with it.
+#[cfg(test)]
 pub fn intentional(mut content: RoomMessageEventContent) -> RoomMessageEventContent {
     content.mentions.get_or_insert_with(Mentions::new);
     content

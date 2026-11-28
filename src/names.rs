@@ -14,7 +14,7 @@
 //! render 3 without asking again. A profile lookup is never required: it is
 //! bounded in time, its answer is cached (failures too) and a 403, 404,
 //! network or federation error simply leaves 3 in place.
-//! Message pills (`mentionify`) use 1, 3 and 4 and never ask a server.
+//! Message pills (`labels`) use 1, 3 and 4 and never ask a server.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -264,12 +264,12 @@ pub async fn labels(ctx: &BotContext, room: &Room, mxids: &[String]) -> HashMap<
     names
 }
 
-/// `text` with its `@user:server` mentions as pills named by `labels`.
+/// `text` as a command's answer, its `@user:server` mentions as pills named by `labels`.
 /// Must not be called while holding the state lock.
-pub async fn mentionify(ctx: &BotContext, text: &str, room: &Room) -> RoomMessageEventContent {
+pub async fn content(ctx: &BotContext, text: &str, room: &Room) -> RoomMessageEventContent {
     let mxids = crate::format::extract_mxids(text);
     let names = labels(ctx, room, &mxids).await;
-    crate::format::mentionify_with_names(text, &names)
+    crate::format::named(text, &names).render(None)
 }
 
 #[cfg(test)]

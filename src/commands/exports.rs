@@ -21,7 +21,7 @@ pub(crate) async fn cmd_cleanplan(
 
 /// `!plan` as sent: user pills, but nobody in `m.mentions`.
 pub(crate) fn plan_message(state: &crate::state::State, n: usize) -> RoomMessageEventContent {
-    format::intentional(format::mentionify(&plan_text(state, n)))
+    format::content(&plan_text(state, n))
 }
 
 /// The next `n` weeks, week by week: everyone as a user pill that pings
@@ -80,7 +80,7 @@ pub(crate) async fn cmd_pdf_style(
         lines.push(format!("days · {}", Style::Days.describe()));
         lines.push(format!("tick · {}", Style::Tick.describe()));
         lines.push(USAGE.into());
-        return Ok(Some(format::mentionify(&lines.join("\n"))));
+        return Ok(Some(format::content(&lines.join("\n"))));
     }
     // The style is the last word; anything before it names a group.
     let (choice, group) = args.split_last().expect("not empty");
@@ -89,7 +89,7 @@ pub(crate) async fn cmd_pdf_style(
         word => match Style::parse(word) {
             Some(style) => Some(style),
             None => {
-                return Ok(Some(format::mentionify(&format!(
+                return Ok(Some(format::content(&format!(
                     "📄 Unknown style «{choice}». Use {USAGE}."
                 ))))
             }
@@ -119,7 +119,7 @@ pub(crate) async fn cmd_pdf_style(
     } else {
         let name = group.join(" ");
         let Some(g) = state.group_by_name(&name) else {
-            return Ok(Some(format::mentionify(&group_not_found(&name))));
+            return Ok(Some(format::content(&group_not_found(&name))));
         };
         let (id, name) = (g.id.clone(), g.name.clone());
         match style {
@@ -141,7 +141,7 @@ pub(crate) async fn cmd_pdf_style(
         }
     };
     state.save(&ctx.state_path).await?;
-    Ok(Some(format::mentionify(&reply)))
+    Ok(Some(format::content(&reply)))
 }
 
 fn tick_note(style: crate::paper::Style) -> &'static str {
@@ -249,7 +249,7 @@ pub(crate) async fn cmd_pdf(
             crate::paper::one_page_per_group(&mut snapshot, &state);
         }
         if snapshot.is_empty() {
-            return Ok(Some(format::mentionify("📄 No duties in this date range.")));
+            return Ok(Some(format::content("📄 No duties in this date range.")));
         }
         let document = if view {
             crate::paper::view(&state, &snapshot)
@@ -298,7 +298,7 @@ pub(crate) async fn cmd_pdf(
         Ok(b) => b,
         Err(e) => {
             tracing::warn!("tectonic render failed: {e}");
-            return Ok(Some(format::mentionify(
+            return Ok(Some(format::content(
                 "❌ PDF could not be generated. Please ask an admin to check the renderer.",
             )));
         }
@@ -354,7 +354,7 @@ pub(crate) async fn cmd_ical(
         [] => 26,
         [n] if n.parse::<usize>().is_ok() => n.parse::<usize>().unwrap_or(26).clamp(1, 104),
         _ => {
-            return Ok(Some(format::mentionify(
+            return Ok(Some(format::content(
                 "🗓 !ical [weeks] is about your own turns: where your calendar is, or a file.",
             )))
         }
@@ -375,7 +375,7 @@ pub(crate) async fn cmd_ical(
     // Their own calendar in the cloud: where it is.
     if let Some(name) = calendar {
         let web_url = ctx.config.nextcloud.as_ref().and_then(|n| n.web_url());
-        return Ok(Some(format::mentionify(&crate::calendars::where_it_is(
+        return Ok(Some(format::content(&crate::calendars::where_it_is(
             &name,
             web_url.as_deref(),
         ))));
@@ -395,7 +395,7 @@ pub(crate) async fn cmd_ical(
         None,
     );
     mxbot_common::send::post(room, &file, &mxbot_common::send::SendKey::fresh()).await?;
-    Ok(Some(format::mentionify(&no_cloud_calendar_yet(ctx))))
+    Ok(Some(format::content(&no_cloud_calendar_yet(ctx))))
 }
 
 /// Why someone gets a file instead of their calendar in the cloud.

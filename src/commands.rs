@@ -1,11 +1,6 @@
 use anyhow::Result;
 use matrix_sdk::{
-    ruma::{
-        events::room::message::{
-            Relation, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
-        },
-        OwnedEventId, OwnedUserId,
-    },
+    ruma::{events::room::message::RoomMessageEventContent, OwnedEventId, OwnedUserId},
     Room,
 };
 use mxbot_common::{format::Message, matrix_sdk};
@@ -99,17 +94,6 @@ impl Answer {
             Answer::InThread { root, to } => message.thread_reply(root, to),
         }
     }
-
-    /// This answer as the relation of an event content built by hand (a file, for now).
-    pub fn relation(&self) -> Relation<RoomMessageEventContentWithoutRelation> {
-        use matrix_sdk::ruma::events::relation::{Reply, Thread};
-        match self {
-            Answer::Reply(to) => Relation::Reply(Reply::with_event_id(to.clone())),
-            Answer::InThread { root, to } => {
-                Relation::Thread(Thread::reply(root.clone(), to.clone()))
-            }
-        }
-    }
 }
 
 pub async fn handle(
@@ -133,9 +117,9 @@ pub async fn handle(
         && !ctx.is_admin(sender)
         && !private_command_allowed(cmd, &args)
     {
-        return Ok(Some(format::intentional(format::mentionify(
+        return Ok(Some(format::content(
             "🏠 Use that command in the cleaning room.",
-        ))));
+        )));
     }
 
     // Update the sender's display name from Matrix on every command
@@ -200,12 +184,12 @@ pub async fn handle(
         }
         ("!sos" | "!cant", _) => {
             let reply = cmd_sos(ctx, sender, room, &args).await?;
-            return Ok(reply.map(|s| format::intentional(format::mentionify(&s))));
+            return Ok(reply.map(|s| format::content(&s)));
         }
         ("!help", Some("post")) => return cmd_help_post(ctx, sender, room).await,
         ("!member", Some("welcome")) => return cmd_member_welcome(ctx, sender, room, rest).await,
         ("!ical", Some("reset" | "revoke")) => {
-            return Ok(Some(format::mentionify(
+            return Ok(Some(format::content(
                 "🗓 There are no calendar links anymore: your turns are in your own calendar \
                  in the house cloud (!ical says where), or !ical sends them as a file.",
             )))
@@ -293,9 +277,17 @@ pub async fn handle(
 
     match reply {
         None => Ok(None),
-        Some(s) => Ok(Some(format::intentional(
-            crate::names::mentionify(ctx, &s, room).await,
-        ))),
+        Some(s) => Ok(Some(crate::names::content(ctx, &s, room).await)),
+    }
+}
+
+/// A command's answer `content` as sent: `answer_to` the command (in the cleaning room), or on
+/// its own (in a private chat). It pings who it mentions, nobody else.
+pub fn answer_message(content: RoomMessageEventContent, answer_to: Option<&Answer>) -> Message {
+    let message = Message::content(content);
+    match answer_to {
+        Some(answer) => answer.apply(message),
+        None => message,
     }
 }
 
@@ -581,4 +573,48 @@ fn renamed_command_hint(cmd: &str) -> Option<String> {
     Some(format!(
         "🔀 {cmd} was renamed. Use {new}.\n❔ !help lists all commands."
     ))
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+    use matrix_sdk::ruma::owned_event_id;
+
+    #[test]
+    fn a_command_answer_is_sent_as_before() {
+        let json = |m: Message| m.to_json(None);
+        let reply = Answer::Reply(owned_event_id!("$command:example.org"));
+        let thread = Answer::InThread {
+            root: owned_event_id!("$root:example.org"),
+            to: owned_event_id!("$command:example.org"),
+        };
+        let done = || format::content("✅ Kitchen done, @bob:example.org, thanks!");
+        assert_eq!(
+            json(answer_message(done(), Some(&reply))),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "✅ Kitchen done, bob, thanks!",
+                "format": "org.matrix.custom.html",
+                "formatted_body": "✅ Kitchen done, <a href=\"https://matrix.to/#/@bob:example.org\">bob</a>, thanks!",
+                "m.mentions": { "user_ids": ["@bob:example.org"] },
+                "m.relates_to": { "m.in_reply_to": { "event_id": "$command:example.org" } },
+            })
+        );
+        assert_eq!(
+            json(answer_message(done(), Some(&thread)))["m.relates_to"],
+            serde_json::json!({
+                "rel_type": "m.thread",
+                "event_id": "$root:example.org",
+                "m.in_reply_to": { "event_id": "$command:example.org" },
+            })
+        );
+        // In a private chat, a plain answer: no relation, nobody pinged.
+        assert_eq!(
+            json(answer_message(
+                RoomMessageEventContent::text_plain("✅ Linked."),
+                None
+            )),
+            serde_json::json!({ "msgtype": "m.text", "body": "✅ Linked.", "m.mentions": {} })
+        );
+    }
 }

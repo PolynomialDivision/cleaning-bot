@@ -571,7 +571,7 @@ pub(crate) async fn cmd_take(
     answer_to: Answer,
 ) -> Result<Option<RoomMessageEventContent>> {
     let relation = (room.room_id() == ctx.room_id).then_some(answer_to);
-    let say = |text: &str| Some(format::intentional(format::mentionify(text)));
+    let say = |text: &str| Some(format::content(text));
     if args.is_empty() {
         let posted = crate::turn_menu::post_take(ctx, room, sender, relation).await?;
         return Ok(if posted {
@@ -1097,7 +1097,7 @@ pub(crate) async fn cmd_remind(
             Some(name) => match state.group_by_name(name) {
                 Some(g) if g.is_active => vec![g.clone()],
                 _ => {
-                    return Ok(Some(format::mentionify(&format!(
+                    return Ok(Some(format::content(&format!(
                         "❌ Group «{name}» not found or disabled."
                     ))))
                 }
@@ -1132,7 +1132,7 @@ pub(crate) async fn cmd_remind(
         chosen
     };
     if turns.is_empty() {
-        return Ok(Some(format::mentionify(
+        return Ok(Some(format::content(
             "✅ Nothing due and uncleaned right now.",
         )));
     }
@@ -1145,7 +1145,7 @@ pub(crate) async fn cmd_remind(
         None,
     )
     .await;
-    Ok(Some(format::mentionify(match sent {
+    Ok(Some(format::content(match sent {
         Ok(Some(_)) => "✅ Reminder sent.",
         Ok(None) => "⚠️ Nobody is assigned to the open turns.\n👉 !plan assign",
         Err(e) => {

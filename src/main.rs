@@ -11,7 +11,6 @@ use mxbot_common::{
         ruma::{
             events::{
                 reaction::OriginalSyncReactionEvent,
-                relation::Reply,
                 room::{
                     member::{MembershipState, OriginalSyncRoomMemberEvent},
                     message::{
@@ -380,7 +379,7 @@ async fn main() -> Result<()> {
                     match commands::handle(&ctx, &sender, &room, line, answer_to.clone()).await {
                         Ok(Some(reply)) => replies.push(reply),
                         Err(e) if e.is::<mxbot_common::admin::NotAdmin>() => replies.push(
-                            format::mentionify("❌ This command requires admin privileges."),
+                            format::content("❌ This command requires admin privileges."),
                         ),
                         Ok(None) => {}
                         Err(e) => {
@@ -405,7 +404,7 @@ async fn main() -> Result<()> {
                         client.get_room(&ctx.room_id)
                     };
                     if let Some(r) = target {
-                        let mut content = if replies.len() == 1 {
+                        let content = if replies.len() == 1 {
                             replies.remove(0)
                         } else {
                             let joined = replies
@@ -419,14 +418,16 @@ async fn main() -> Result<()> {
                                 })
                                 .collect::<Vec<_>>()
                                 .join("\n\n");
-                            format::mentionify(&joined)
+                            format::content(&joined)
                         };
-                        if !private {
-                            content.relates_to = Some(answer_to.relation());
-                        }
-                        if let Err(e) =
-                            mxbot_common::send::send_with_retry(&r, format::intentional(content))
-                                .await
+                        let content =
+                            commands::answer_message(content, (!private).then_some(&answer_to));
+                        if let Err(e) = mxbot_common::send::post(
+                            &r,
+                            &content,
+                            &mxbot_common::send::SendKey::fresh(),
+                        )
+                        .await
                         {
                             error!("Failed to answer {sender}: {e}");
                         }
@@ -628,14 +629,18 @@ async fn main() -> Result<()> {
                     Ok(reactions::PlanDone::NothingOpen) => {
                         drop(state);
                         // Said to them, as a reply to what they reacted on.
-                        let mut content = format::intentional(format::mentionify(&format!(
+                        let content = format::message(&format!(
                             "{sender_mxid} 🤷 You have no open turn this week, nothing to mark."
-                        )));
-                        content.relates_to = Some(Relation::Reply(Reply::with_event_id(
-                            ev.content.relates_to.event_id.clone(),
-                        )));
+                        ))
+                        .reply_to(&ev.content.relates_to.event_id);
                         if let Some(r) = client.get_room(&ctx.room_id) {
-                            if let Err(e) = mxbot_common::send::send_with_retry(&r, content).await {
+                            if let Err(e) = mxbot_common::send::post(
+                                &r,
+                                &content,
+                                &mxbot_common::send::SendKey::fresh(),
+                            )
+                            .await
+                            {
                                 error!("Failed to answer {sender_mxid}'s ✅: {e}");
                             }
                         }

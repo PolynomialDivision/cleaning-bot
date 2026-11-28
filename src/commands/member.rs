@@ -249,12 +249,12 @@ pub(crate) async fn cmd_help_post(
 ) -> Result<Option<RoomMessageEventContent>> {
     require_admin(ctx, sender)?;
     let Some(cleaning_room) = room.client().get_room(&ctx.room_id) else {
-        return Ok(Some(format::mentionify("❌ I'm not in the cleaning room.")));
+        return Ok(Some(format::content("❌ I'm not in the cleaning room.")));
     };
     crate::help_board::post(ctx, &cleaning_room).await?;
     // In the room the board speaks for itself; a direct chat gets word.
     Ok((room.room_id() != ctx.room_id)
-        .then(|| format::mentionify("✅ Help board posted in the cleaning room.")))
+        .then(|| format::content("✅ Help board posted in the cleaning room.")))
 }
 
 /// `!mygroups`: the group selector again (the welcome, the first time).
@@ -293,19 +293,19 @@ pub(crate) async fn cmd_member_welcome(
                 state.save(&ctx.state_path).await?;
                 mxid
             }
-            Err(why) => return Ok(Some(format::mentionify(&why))),
+            Err(why) => return Ok(Some(format::content(&why))),
         }
     };
     let Some(cleaning_room) = room.client().get_room(&ctx.room_id) else {
-        return Ok(Some(format::mentionify("❌ I'm not in the cleaning room.")));
+        return Ok(Some(format::content("❌ I'm not in the cleaning room.")));
     };
     crate::onboarding::post_selector(ctx, &cleaning_room, &target, true).await?;
     // In the room the welcome speaks for itself; a direct chat gets word.
     Ok((room.room_id() != ctx.room_id).then(|| {
-        format::intentional(format::mentionify(&format!(
+        format::content(&format!(
             "✅ Welcome sent to {}.",
             crate::view::user_id_link(&target)
-        )))
+        ))
     }))
 }
 

@@ -84,15 +84,13 @@ pub(crate) async fn cmd_announceweek(
     require_admin(ctx, sender)?;
     let (year, week) = current_iso_week();
     match crate::scheduler::announce_weekly_plan(ctx, room, year, week).await {
-        Ok(Some(_)) => Ok(Some(format::mentionify(
-            "🧹 Weekly plan posted and pinned.",
-        ))),
-        Ok(None) => Ok(Some(format::mentionify(
+        Ok(Some(_)) => Ok(Some(format::content("🧹 Weekly plan posted and pinned."))),
+        Ok(None) => Ok(Some(format::content(
             "🤷 Nothing is due this week, so there is no plan to announce.",
         ))),
         Err(e) => {
             tracing::error!("!plan announce failed: {e}");
-            Ok(Some(format::mentionify(&format!(
+            Ok(Some(format::content(&format!(
                 "❌ Failed to announce weekly plan: {e}"
             ))))
         }

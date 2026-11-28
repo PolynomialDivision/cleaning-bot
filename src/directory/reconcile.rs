@@ -43,10 +43,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use mxbot_common::{
     directory::{Contact, People, Person as Resident, Snapshot},
-    matrix_sdk::{
-        ruma::{events::room::message::RoomMessageEventContent, OwnedUserId},
-        Client,
-    },
+    matrix_sdk::{ruma::OwnedUserId, Client},
 };
 use tracing::{info, warn};
 
@@ -801,9 +798,8 @@ pub async fn tell_admins(ctx: &BotContext, client: &Client, text: &str) {
         .into_iter()
         .filter(|room| mxbot_common::rooms::admin_dm_partner(room, &admins_now).is_some())
         .collect();
-    let content = |text: &str| -> RoomMessageEventContent {
-        crate::format::intentional(crate::format::mentionify(text))
-    };
+    let content = crate::format::message;
+    let fresh = mxbot_common::send::SendKey::fresh;
     if dms.is_empty() {
         let mut admins: Vec<String> = admins_now.iter().map(|u| u.to_string()).collect();
         admins.sort();
@@ -812,13 +808,13 @@ pub async fn tell_admins(ctx: &BotContext, client: &Client, text: &str) {
             return;
         };
         let message = content(&format!("{text}\n{}", admins.join(" ")));
-        if let Err(e) = mxbot_common::send::send_with_retry(&room, message).await {
+        if let Err(e) = mxbot_common::send::post(&room, &message, &fresh()).await {
             warn!("Directory: telling the admins: {e}");
         }
         return;
     }
     for room in dms {
-        if let Err(e) = mxbot_common::send::send_with_retry(&room, content(text)).await {
+        if let Err(e) = mxbot_common::send::post(&room, &content(text), &fresh()).await {
             warn!("Directory: telling an admin: {e}");
         }
     }
