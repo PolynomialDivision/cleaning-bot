@@ -573,7 +573,14 @@ pub(crate) async fn cmd_take(
     let relation = (room.room_id() == ctx.room_id).then_some(answer_to);
     let say = |text: &str| Some(format::content(text));
     if args.is_empty() {
-        let posted = crate::turn_menu::post_take(ctx, room, sender, relation).await?;
+        let posted = crate::turn_menu::post_take(
+            ctx,
+            room,
+            sender,
+            relation,
+            &mxbot_common::send::SendKey::fresh(),
+        )
+        .await?;
         return Ok(if posted {
             None
         } else {
@@ -590,7 +597,14 @@ pub(crate) async fn cmd_take(
             Err(why) => return Ok(say(&why)),
         }
     };
-    crate::turn_menu::post_menu(ctx, room, menu, relation).await?;
+    crate::turn_menu::post_menu(
+        ctx,
+        room,
+        menu,
+        relation,
+        &mxbot_common::send::SendKey::fresh(),
+    )
+    .await?;
     Ok(None)
 }
 

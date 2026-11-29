@@ -10,6 +10,7 @@ use mxbot_common::{
         events::room::message::{MessageType, RoomMessageEventContent},
         EventId, OwnedEventId, OwnedRoomId, OwnedUserId, UserId,
     },
+    send::SendKey,
     supervise::{supervise, supervise_ticking},
     Bot,
 };
@@ -599,8 +600,21 @@ async fn on_reaction(
     let reacted_to = reaction.target.to_string();
     let emoji_key = reaction.key.clone();
     let sender_mxid = sender.as_str().to_owned();
+    // What the bot sends for this tap goes out under transaction IDs of its own: handed over
+    // again (after a crash before the ledger marked it done), the homeserver answers a send
+    // repeated with the event it has.
+    let key = SendKey::new("cleaning:tap", &event.event_id);
 
-    match paper::reaction(&ctx, room, &sender, &reacted_to, &emoji_key).await {
+    match paper::reaction(
+        &ctx,
+        room,
+        &sender,
+        &reacted_to,
+        &emoji_key,
+        &key.part("paper"),
+    )
+    .await
+    {
         Ok(true) => {
             onboarding::consume_tap(room, &event.event_id, bot_user_id).await;
             return;
@@ -676,6 +690,7 @@ async fn on_reaction(
         &reacted_to,
         &emoji_key,
         bot_user_id,
+        &key,
     )
     .await
     {
@@ -697,6 +712,7 @@ async fn on_reaction(
             &event.sender,
             &sender,
             action,
+            &key,
         )
         .await;
         // Take the button press back, so it can be pressed again.
@@ -713,6 +729,7 @@ async fn on_reaction(
             &sender,
             &reacted_to,
             &emoji_key,
+            &key,
         )
         .await
     {
@@ -750,8 +767,7 @@ async fn on_reaction(
             .reply_to(&reaction.target);
             if let Some(r) = client.get_room(&ctx.room_id) {
                 if let Err(e) =
-                    mxbot_common::send::post(&r, &content, &mxbot_common::send::SendKey::fresh())
-                        .await
+                    mxbot_common::send::post(&r, &content, &key.part("nothing-open")).await
                 {
                     error!("Failed to answer {sender_mxid}'s ✅: {e}");
                 }
@@ -771,6 +787,7 @@ async fn on_reaction(
                         &sender_mxid,
                         trade,
                         Some(event.event_id.to_string()),
+                        &key.part("early-swap"),
                     )
                     .await;
                 }

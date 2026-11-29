@@ -1079,6 +1079,7 @@ pub async fn reaction(
     user: &OwnedUserId,
     target: &str,
     key: &str,
+    tap: &SendKey,
 ) -> Result<bool> {
     let p = ctx.state.lock().await.paper_scans.get(target).cloned();
     let Some(mut p) = p else {
@@ -1112,7 +1113,7 @@ pub async fn reaction(
     }
     let id = OwnedEventId::try_from(target)?;
     let content = paper_result(&id, &p.result.unwrap_or_default());
-    mxbot_common::send::post(room, &content, &SendKey::fresh()).await?;
+    mxbot_common::send::post(room, &content, tap).await?;
     if let Some(main) = room.client().get_room(&ctx.room_id) {
         let (y, w) = crate::state::current_iso_week();
         crate::scheduler::refresh_pinned_plan(ctx, &main, y, w).await;

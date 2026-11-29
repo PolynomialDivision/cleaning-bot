@@ -445,6 +445,7 @@ pub fn open_request<'s>(state: &'s State, duty: &Duty) -> Option<(&'s String, &'
 
 pub fn new_request(duty: &Duty, requester: &str, trigger: Option<String>) -> HelpRequest {
     HelpRequest {
+        tap: None,
         requester: requester.to_owned(),
         group_id: duty.group.id.clone(),
         slot_index: duty.slot_index,
@@ -1121,19 +1122,19 @@ fn reply_message(to: &EventId, user: &str, text: &str) -> Message {
     format::message(&format!("{user} {text}")).reply_to(to)
 }
 
-/// A short answer to `user`, as a reply to `to`.
-async fn reply(room: &Room, to: &str, user: &str, text: &str) {
+/// A short answer to `user`, as a reply to `to`, under `key`.
+async fn reply(room: &Room, to: &str, user: &str, text: &str, key: &SendKey) {
     let Ok(id) = to.parse::<OwnedEventId>() else {
         return;
     };
     let content = reply_message(&id, user, text);
-    if let Err(e) = mxbot_common::send::post(room, &content, &SendKey::fresh()).await {
+    if let Err(e) = mxbot_common::send::post(room, &content, key).await {
         tracing::warn!("Failed to answer a swap reaction: {e}");
     }
 }
 
-async fn seed(room: &Room, event_id: &OwnedEventId, keys: &[&str]) {
-    let sent = reaction::buttons(room, event_id, keys, &SendKey::fresh()).await;
+async fn seed(room: &Room, event_id: &OwnedEventId, keys: &[&str], key: &SendKey) {
+    let sent = reaction::buttons(room, event_id, keys, key).await;
     for (key, result) in keys.iter().zip(sent) {
         if let Err(e) = result {
             tracing::warn!("Failed to seed {key}: {e}");
@@ -1156,13 +1157,14 @@ async fn refresh_plan(ctx: &BotContext, room: &Room) {
     crate::scheduler::refresh_pinned_plan(ctx, room, year, week).await;
 }
 
-/// Tell whoever an early swap moved, and keep the message for ↩️.
+/// Tell whoever an early swap moved (under `key`), and keep the message for ↩️.
 pub async fn post_early_swap(
     ctx: &BotContext,
     room: &Room,
     cleaner: &str,
     trade: Trade,
     reaction_id: Option<String>,
+    key: &SendKey,
 ) {
     let (text, notify, record) = {
         let state = ctx.state.lock().await;
@@ -1179,7 +1181,7 @@ pub async fn post_early_swap(
     let event_id = match mxbot_common::send::post(
         room,
         &content(ctx, room, &text, &notify).await,
-        &SendKey::fresh(),
+        key,
     )
     .await
     {
@@ -1194,20 +1196,21 @@ pub async fn post_early_swap(
         state.early_swaps.insert(event_id.to_string(), record);
         save(ctx, &mut state).await;
     }
-    seed(room, &event_id, &[UNDO]).await;
+    seed(room, &event_id, &[UNDO], &key.part("buttons")).await;
 }
 
-/// Post a request for `req` in the cleaning room.
+/// Post a request for `req` in the cleaning room, under `key`.
 pub async fn post_request(
     ctx: &BotContext,
     room: &Room,
     mut req: HelpRequest,
+    key: &SendKey,
 ) -> Option<OwnedEventId> {
     let (text, notify) = request_text(&*ctx.state.lock().await, &req);
     let event_id = match mxbot_common::send::post(
         room,
         &content(ctx, room, &text, &notify).await,
-        &SendKey::fresh(),
+        key,
     )
     .await
     {
@@ -1233,13 +1236,14 @@ pub async fn post_request(
     } else {
         &[TAKE, SWAP, UNDO]
     };
-    seed(room, &event_id, buttons).await;
+    seed(room, &event_id, buttons, &key.part("buttons")).await;
     Some(event_id)
 }
 
 /// A reaction in the cleaning room that may be about swapping: 🆘 on the
 /// plan or a reminder; 🙋, 🔄 or ↩️ on a request; ↩️ on an early swap.
-/// Returns whether it was one of these (and so needs nothing else).
+/// Returns whether it was one of these (and so needs nothing else). What it sends goes out
+/// under `tap`, the tap's own key.
 pub async fn on_reaction(
     ctx: &BotContext,
     room: &Room,
@@ -1247,6 +1251,7 @@ pub async fn on_reaction(
     sender: &UserId,
     reacted_to: &str,
     key: &str,
+    tap: &SendKey,
 ) -> bool {
     let what = {
         let state = ctx.state.lock().await;
@@ -1287,26 +1292,38 @@ pub async fn on_reaction(
                 on_plan,
                 swap,
             };
-            ask(ctx, room, reaction_id, sender, reacted_to, asking, today).await;
+            ask(
+                ctx,
+                room,
+                reaction_id,
+                sender,
+                reacted_to,
+                asking,
+                today,
+                tap,
+            )
+            .await;
             if swap {
                 // 🔄 is a button; 🆘 stays, taking it back withdraws.
                 consume(room, reaction_id).await;
             }
         }
-        Tap::Request => on_request(ctx, room, sender, reacted_to, today).await,
+        Tap::Request => on_request(ctx, room, sender, reacted_to, today, tap).await,
         Tap::Offer(swap) => {
-            offer(ctx, room, sender, reacted_to, swap, today).await;
+            offer(ctx, room, sender, reacted_to, swap, today, tap).await;
             consume(room, reaction_id).await;
         }
         Tap::Confirm => {
-            confirm(ctx, room, sender, reacted_to, today).await;
+            confirm(ctx, room, reaction_id, sender, reacted_to, today).await;
             consume(room, reaction_id).await;
         }
         Tap::TakeMenu => {
-            take_menu(ctx, room, sender, reacted_to).await;
+            take_menu(ctx, room, sender, reacted_to, tap).await;
             consume(room, reaction_id).await;
         }
-        Tap::EarlyUndo => undo_early(ctx, room, sender.as_str(), reacted_to, None, today).await,
+        Tap::EarlyUndo => {
+            undo_early(ctx, room, sender.as_str(), reacted_to, None, today, tap).await
+        }
     }
     true
 }
@@ -1351,6 +1368,7 @@ async fn offer(
     request_id: &str,
     swap: bool,
     today: NaiveDate,
+    key: &SendKey,
 ) {
     let who = sender.as_str();
     let (check, swap_only, asked_already) = {
@@ -1386,7 +1404,7 @@ async fn offer(
         Taken::NotOpen => Some("⌛ That one is sorted already."),
     };
     if let Some(text) = answer {
-        reply(room, request_id, who, text).await;
+        reply(room, request_id, who, text, &key.part("answer")).await;
         return;
     }
     let mut card = ConfirmCard {
@@ -1395,6 +1413,7 @@ async fn offer(
         swap,
         give: None,
         note: None,
+        noted_tap: None,
         status: CardStatus::Asking,
         rendered: String::new(),
     };
@@ -1414,7 +1433,8 @@ async fn offer(
     };
     let names = crate::names::labels(ctx, room, &format::extract_mxids(&card.rendered)).await;
     let message = format::addressed(&card.rendered, &names, &[]).reply_to(&request_event);
-    let event_id = match mxbot_common::send::post(room, &message, &SendKey::fresh()).await {
+    let key = key.part("question");
+    let event_id = match mxbot_common::send::post(room, &message, &key).await {
         Ok(event_id) => event_id,
         Err(e) => {
             tracing::warn!("Failed to ask to confirm a takeover: {e}");
@@ -1428,18 +1448,28 @@ async fn offer(
             return;
         }
     }
-    seed(room, &event_id, &["✅"]).await;
+    seed(room, &event_id, &["✅"], &key.part("buttons")).await;
 }
 
 /// ✅ on question `card_id`: by the one asked, it goes through (if it still
 /// can; the question then says why not). Anyone else's ✅ does nothing.
-async fn confirm(ctx: &BotContext, room: &Room, sender: &UserId, card_id: &str, today: NaiveDate) {
+async fn confirm(
+    ctx: &BotContext,
+    room: &Room,
+    reaction_id: &EventId,
+    sender: &UserId,
+    card_id: &str,
+    today: NaiveDate,
+) {
     let request_id = {
         let mut state = ctx.state.lock().await;
         let Some(mut card) = state.confirm_cards.get(card_id).cloned() else {
             return;
         };
-        if card.user_id != sender.as_str() || card.status != CardStatus::Asking {
+        if card.user_id != sender.as_str()
+            || card.status != CardStatus::Asking
+            || card.noted_tap.as_deref() == Some(reaction_id.as_str())
+        {
             return;
         }
         let Some(mut req) = state.help_requests.get(&card.request_id).cloned() else {
@@ -1454,6 +1484,8 @@ async fn confirm(ctx: &BotContext, room: &Room, sender: &UserId, card_id: &str, 
         if card.swap && give.is_some() && give != card.give {
             card.give = give;
             card.note = Some("🔀 That changed, see above. ✅ again if it suits you.".to_owned());
+            // This ✅ saw the old turn: handed over again, it confirms nothing.
+            card.noted_tap = Some(reaction_id.to_string());
             let request_id = card.request_id.clone();
             state.confirm_cards.insert(card_id.to_owned(), card);
             if save(ctx, &mut state).await {
@@ -1487,14 +1519,14 @@ async fn confirm(ctx: &BotContext, room: &Room, sender: &UserId, card_id: &str, 
 
 /// 🙋 on the plan (`plan_id`): the sender's menu of turns to take over, in
 /// their private chat if they have one, else under the plan.
-async fn take_menu(ctx: &BotContext, room: &Room, sender: &UserId, plan_id: &str) {
+async fn take_menu(ctx: &BotContext, room: &Room, sender: &UserId, plan_id: &str, key: &SendKey) {
     let private = crate::help_board::private_chat(ctx, &room.client(), &sender.to_owned()).await;
     let target = private.as_ref().unwrap_or(room);
     let relation = match (&private, plan_id.parse::<OwnedEventId>()) {
         (None, Ok(plan)) => Some(crate::commands::Answer::Reply(plan)),
         _ => None,
     };
-    match crate::turn_menu::post_take(ctx, target, sender, relation).await {
+    match crate::turn_menu::post_take(ctx, target, sender, relation, &key.part("menu")).await {
         Ok(true) => {}
         Ok(false) => {
             reply(
@@ -1502,6 +1534,7 @@ async fn take_menu(ctx: &BotContext, room: &Room, sender: &UserId, plan_id: &str
                 plan_id,
                 sender.as_str(),
                 crate::turn_menu::NOTHING_TO_TAKE,
+                &key.part("answer"),
             )
             .await
         }
@@ -1537,6 +1570,7 @@ pub(crate) async fn update_cards(ctx: &BotContext, room: &Room, request_id: Opti
 /// 🆘 (or 🔄) on the plan (its week and the next) or a reminder of its
 /// week: a request for the sender's open turn. Several on the plan: their
 /// menu to pick one; several on a reminder: a request each.
+#[allow(clippy::too_many_arguments)]
 async fn ask(
     ctx: &BotContext,
     room: &Room,
@@ -1545,6 +1579,7 @@ async fn ask(
     reacted_to: &str,
     asking: Asking,
     today: NaiveDate,
+    key: &SendKey,
 ) {
     let Asking {
         week,
@@ -1553,6 +1588,14 @@ async fn ask(
     } = asking;
     let (fresh, asked) = {
         let state = ctx.state.lock().await;
+        // This tap asked already (handed over again): its requests stand.
+        if state
+            .help_requests
+            .values()
+            .any(|r| r.tap.as_deref() == Some(reaction_id.as_str()))
+        {
+            return;
+        }
         let mut weeks = vec![week];
         if on_plan {
             weeks.push(crate::state::add_weeks(week.0, week.1, 1));
@@ -1575,6 +1618,7 @@ async fn ask(
                 let trigger = (!swap).then(|| reaction_id.to_string());
                 let mut req = new_request(d, sender.as_str(), trigger);
                 req.swap_only = swap;
+                req.tap = Some(reaction_id.to_string());
                 req
             })
             .collect();
@@ -1586,7 +1630,7 @@ async fn ask(
         } else {
             "🤷 Nothing open of yours this week."
         };
-        reply(room, reacted_to, sender.as_str(), text).await;
+        reply(room, reacted_to, sender.as_str(), text, &key.part("answer")).await;
         return;
     }
     if fresh.is_empty() {
@@ -1595,6 +1639,7 @@ async fn ask(
             reacted_to,
             sender.as_str(),
             "☝️ You already asked, see your 🆘 above.",
+            &key.part("answer"),
         )
         .await;
         return;
@@ -1616,14 +1661,16 @@ async fn ask(
                 "🤔 Which one? Tap its number, then 🆘.".to_owned()
             });
             let relation = Some(crate::commands::Answer::Reply(plan));
-            if let Err(e) = crate::turn_menu::post_menu(ctx, room, menu, relation).await {
+            if let Err(e) =
+                crate::turn_menu::post_menu(ctx, room, menu, relation, &key.part("menu")).await
+            {
                 tracing::warn!("Failed to post a turn menu for a 🆘: {e}");
             }
             return;
         }
     }
-    for req in fresh {
-        post_request(ctx, room, req).await;
+    for (n, req) in fresh.into_iter().enumerate() {
+        post_request(ctx, room, req, &key.part("request").part(n)).await;
     }
 }
 
@@ -1635,6 +1682,7 @@ async fn on_request(
     sender: &UserId,
     request_id: &str,
     today: NaiveDate,
+    key: &SendKey,
 ) {
     let who = sender.as_str();
     let mut state = ctx.state.lock().await;
@@ -1691,10 +1739,17 @@ async fn on_request(
     }
     drop(state);
     if let Some((user, text)) = tell {
-        reply(room, request_id, &user, &text).await;
+        reply(room, request_id, &user, &text, &key.part("told")).await;
     }
     if too_late {
-        reply(room, request_id, who, "⌛ Too late, it has started.").await;
+        reply(
+            room,
+            request_id,
+            who,
+            "⌛ Too late, it has started.",
+            &key.part("too-late"),
+        )
+        .await;
     }
     if changed {
         update_request(ctx, room, request_id).await;
@@ -1736,6 +1791,7 @@ async fn undo_early(
     notice_id: &str,
     reaction: Option<&str>,
     today: NaiveDate,
+    key: &SendKey,
 ) {
     let mut state = ctx.state.lock().await;
     let Some(mut swap) = state.early_swaps.get(notice_id).cloned() else {
@@ -1751,7 +1807,14 @@ async fn undo_early(
         Ok(false) => {
             drop(state);
             if reaction.is_none() {
-                reply(room, notice_id, who, "⌛ Too late, it has started.").await;
+                reply(
+                    room,
+                    notice_id,
+                    who,
+                    "⌛ Too late, it has started.",
+                    &key.part("too-late"),
+                )
+                .await;
             }
             return;
         }
@@ -1803,7 +1866,17 @@ pub async fn on_redaction(ctx: &BotContext, room: &Room, sender: &str, redacted_
         (early, requests)
     };
     if let Some(notice) = early {
-        undo_early(ctx, room, sender, &notice, Some(redacted_id), today).await;
+        // a ✅ taken back: it says nothing
+        undo_early(
+            ctx,
+            room,
+            sender,
+            &notice,
+            Some(redacted_id),
+            today,
+            &SendKey::fresh(),
+        )
+        .await;
     }
     for id in requests {
         update_request(ctx, room, &id).await;
@@ -2417,6 +2490,7 @@ mod tests {
             swap,
             give: None,
             note: None,
+            noted_tap: None,
             status: CardStatus::Asking,
             rendered: String::new(),
         };

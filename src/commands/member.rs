@@ -19,7 +19,15 @@ pub(crate) async fn cmd_done(
 ) -> Result<Option<String>> {
     let (reply, swapped) = mark_done(ctx, sender, args).await?;
     if let (Some(trade), Some(main)) = (swapped, room.client().get_room(&ctx.room_id)) {
-        crate::trades::post_early_swap(ctx, &main, sender.as_str(), trade, None).await;
+        crate::trades::post_early_swap(
+            ctx,
+            &main,
+            sender.as_str(),
+            trade,
+            None,
+            &mxbot_common::send::SendKey::fresh(),
+        )
+        .await;
     }
     Ok(reply)
 }
@@ -269,7 +277,14 @@ pub(crate) async fn cmd_mygroups(
         .await
         .greeted_users
         .contains(sender.as_str());
-    crate::onboarding::post_selector(ctx, room, sender.as_str(), welcome).await?;
+    crate::onboarding::post_selector(
+        ctx,
+        room,
+        sender.as_str(),
+        welcome,
+        &mxbot_common::send::SendKey::fresh(),
+    )
+    .await?;
     Ok(None)
 }
 
@@ -299,7 +314,14 @@ pub(crate) async fn cmd_member_welcome(
     let Some(cleaning_room) = room.client().get_room(&ctx.room_id) else {
         return Ok(Some(format::content("❌ I'm not in the cleaning room.")));
     };
-    crate::onboarding::post_selector(ctx, &cleaning_room, &target, true).await?;
+    crate::onboarding::post_selector(
+        ctx,
+        &cleaning_room,
+        &target,
+        true,
+        &mxbot_common::send::SendKey::fresh(),
+    )
+    .await?;
     // In the room the welcome speaks for itself; a direct chat gets word.
     Ok((room.room_id() != ctx.room_id).then(|| {
         format::content(&format!(

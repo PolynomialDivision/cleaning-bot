@@ -207,6 +207,10 @@ pub struct HelpRequest {
     /// earliest. Unknown for requests from before.
     #[serde(default)]
     pub asked_at: Option<DateTime<Utc>>,
+    /// The 🆘 or 🔄 on the plan or a reminder that asked: handed over again, it
+    /// asks nothing more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tap: Option<String>,
     /// The text it shows now.
     pub rendered: String,
 }
@@ -275,6 +279,10 @@ pub struct TurnMenu {
     /// Take menus: who held the picked turn when it was picked.
     #[serde(default)]
     pub picked_from: Option<PickedFrom>,
+    /// The tap carried out last (its reaction event ID): handed over again, it
+    /// changes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tap: Option<String>,
 }
 
 /// "Take it over? ✅": the question after someone tapped 🙋 or 🔄 on a
@@ -295,6 +303,10 @@ pub struct ConfirmCard {
     /// Why their last ✅ didn't go through, while it still asks.
     #[serde(default)]
     pub note: Option<String>,
+    /// The ✅ that was told it changed (`note`): handed over again, it confirms
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noted_tap: Option<String>,
     #[serde(default)]
     pub status: CardStatus,
     /// The text it shows now.

@@ -89,7 +89,9 @@ pub async fn post(ctx: &BotContext, room: &Room) -> Result<OwnedEventId> {
 
 /// `account` tapped `action` on `board` (in the cleaning room `room`), as
 /// `user`, the person the plan knows (`directory`): the private chat is
-/// `account`'s, the turns are `user`'s.
+/// `account`'s, the turns are `user`'s. What it sends goes out under `tap`,
+/// the tap's own key: a tap handed over again answers once.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     ctx: &BotContext,
     client: &Client,
@@ -98,15 +100,18 @@ pub async fn run(
     account: &OwnedUserId,
     user: &OwnedUserId,
     action: Action,
+    tap: &SendKey,
 ) {
+    let key = tap.part("answer");
     if action == Action::PrivateChat {
-        if let Err(e) = open_private_chat(ctx, client, account).await {
+        if let Err(e) = open_private_chat(ctx, client, account, &key).await {
             tracing::warn!("Could not open a private chat with {account}: {e}");
             answer(
                 room,
                 board,
                 account,
                 "😕 I couldn't start a private chat with you.\n🔁 Try again later, or invite me yourself.",
+                &tap.part("failed"),
             )
             .await;
         }
@@ -120,8 +125,15 @@ pub async fn run(
             let relation = private
                 .is_none()
                 .then(|| crate::commands::Answer::Reply(board.clone()));
-            match crate::turn_menu::post(ctx, target, user, crate::turn_menu::DEFAULT, relation)
-                .await
+            match crate::turn_menu::post(
+                ctx,
+                target,
+                user,
+                crate::turn_menu::DEFAULT,
+                relation,
+                &key,
+            )
+            .await
             {
                 Ok(true) => Ok(None),
                 Ok(false) => crate::commands::cmd_next(ctx, user, &[]).await,
@@ -132,7 +144,7 @@ pub async fn run(
             let relation = private
                 .is_none()
                 .then(|| crate::commands::Answer::Reply(board.clone()));
-            match crate::turn_menu::post_take(ctx, target, user, relation).await {
+            match crate::turn_menu::post_take(ctx, target, user, relation, &key).await {
                 Ok(true) => Ok(None),
                 Ok(false) => Ok(Some(crate::turn_menu::NOTHING_TO_TAKE.to_owned())),
                 Err(e) => Err(e),
@@ -142,43 +154,44 @@ pub async fn run(
             &*ctx.state.lock().await,
             6,
         ))),
-        Action::Groups => crate::onboarding::post_selector(ctx, target, user.as_str(), false)
+        Action::Groups => crate::onboarding::post_selector(ctx, target, user.as_str(), false, &key)
             .await
             .map(|()| None),
         Action::Pdf => {
             let answer_to = private
                 .is_none()
                 .then(|| crate::commands::Answer::Reply(board.clone()));
-            crate::commands::cmd_pdf(ctx, user, target, &[], answer_to)
+            crate::commands::cmd_pdf(ctx, user, target, &[], answer_to, &key)
                 .await
                 // A reply only when it went wrong; the file speaks for itself.
                 .map(|reply| reply.map(|c| c.body().to_owned()))
         }
         Action::PrivateChat => unreachable!("handled above"),
     };
-    let text = match result {
-        Ok(Some(text)) => text,
+    let (text, key) = match result {
+        Ok(Some(text)) => (text, key),
         Ok(None) => return,
         Err(e) => {
             tracing::warn!("Help board {action:?} for {user} failed: {e}");
-            "😕 That didn't work. Try the command instead.".to_owned()
+            (
+                "😕 That didn't work. Try the command instead.".to_owned(),
+                tap.part("failed"),
+            )
         }
     };
     match private {
         Some(chat) => {
             let content = format::message(&text);
-            if let Err(e) = mxbot_common::send::post(&chat, &content, &SendKey::fresh()).await {
+            if let Err(e) = mxbot_common::send::post(&chat, &content, &key).await {
                 tracing::warn!("Failed to answer {user} privately: {e}");
             }
         }
-        None => answer(room, board, account, &text).await,
+        None => answer(room, board, account, &text, &key).await,
     }
 }
 
-async fn answer(room: &Room, board: &OwnedEventId, user: &UserId, text: &str) {
-    if let Err(e) =
-        mxbot_common::send::post(room, &answer_content(board, user, text), &SendKey::fresh()).await
-    {
+async fn answer(room: &Room, board: &OwnedEventId, user: &UserId, text: &str, key: &SendKey) {
+    if let Err(e) = mxbot_common::send::post(room, &answer_content(board, user, text), key).await {
         tracing::warn!("Failed to answer a help board tap: {e}");
     }
 }
@@ -215,14 +228,20 @@ pub async fn private_chat(ctx: &BotContext, client: &Client, user: &OwnedUserId)
     None
 }
 
-/// Say hello in the private chat with `user`, or, without one yet, invite
-/// them to a new encrypted one (greeted once they join, `greet_on_join`).
-async fn open_private_chat(ctx: &BotContext, client: &Client, user: &OwnedUserId) -> Result<()> {
+/// Say hello in the private chat with `user` (under `key`), or, without one
+/// yet, invite them to a new encrypted one (greeted once they join,
+/// `greet_on_join`).
+async fn open_private_chat(
+    ctx: &BotContext,
+    client: &Client,
+    user: &OwnedUserId,
+    key: &SendKey,
+) -> Result<()> {
     if let Some(chat) = private_chat(ctx, client, user).await {
         let content = format::message(
             "👋 Here I am! Ask me anything you'd ask in the cleaning room:\n!next · !plan · !mygroups · !done · !ical",
         );
-        mxbot_common::send::post(&chat, &content, &SendKey::fresh()).await?;
+        mxbot_common::send::post(&chat, &content, key).await?;
         return Ok(());
     }
     invite_to_private_chat(ctx, client, user).await
@@ -300,7 +319,9 @@ pub async fn greet_on_join(ctx: &BotContext, room: &Room, user: &OwnedUserId) {
         tracing::warn!("Failed to greet {user} privately: {e}");
         return;
     }
-    if let Err(e) = crate::onboarding::post_selector(ctx, room, user.as_str(), false).await {
+    if let Err(e) =
+        crate::onboarding::post_selector(ctx, room, user.as_str(), false, &SendKey::fresh()).await
+    {
         tracing::warn!("Failed to post {user}'s private group selector: {e}");
     }
 }

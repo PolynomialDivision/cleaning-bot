@@ -90,6 +90,7 @@ pub fn new_menu(state: &State, user: &str, room_id: &str, count: usize) -> Optio
         rendered: String::new(),
         kind: MenuKind::Mine,
         picked_from: None,
+        last_tap: None,
     })
 }
 
@@ -163,6 +164,7 @@ pub fn new_take_menu(
         rendered: String::new(),
         kind: MenuKind::Take,
         picked_from,
+        last_tap: None,
     })
 }
 
@@ -187,6 +189,7 @@ pub fn take_one(state: &State, user: &str, room_id: &str, duty: &Duty) -> TurnMe
                 .slot_assignee(&duty.group, duty.slot_index, duty.turn)
                 .map(|p| p.id.clone()),
         }),
+        last_tap: None,
     }
 }
 
@@ -540,32 +543,36 @@ fn tap_own(state: &State, menu: &mut TurnMenu, key: &str, today: NaiveDate) -> T
 // ── Matrix ────────────────────────────────────────────────────────────────────
 
 /// Post a menu of `user`'s next `count` turns in `room` (as `relation`, if
-/// given) and seed its buttons. `false` when they have no turns. Nothing
-/// is posted then.
+/// given, under `key`) and seed its buttons. `false` when they have no turns.
+/// Nothing is posted then.
 pub async fn post(
     ctx: &BotContext,
     room: &Room,
     user: &UserId,
     count: usize,
     relation: Option<Answer>,
+    key: &SendKey,
 ) -> Result<bool> {
     let menu = {
         let state = ctx.state.lock().await;
         new_menu(&state, user.as_str(), room.room_id().as_str(), count)
     };
     match menu {
-        Some(menu) => post_menu(ctx, room, menu, relation).await.map(|()| true),
+        Some(menu) => post_menu(ctx, room, menu, relation, key)
+            .await
+            .map(|()| true),
         None => Ok(false),
     }
 }
 
-/// Post a take menu for `user` in `room` (as `relation`, if given). `false`
-/// when there's nothing to take over: nothing is posted then.
+/// Post a take menu for `user` in `room` (as `relation`, if given, under
+/// `key`). `false` when there's nothing to take over: nothing is posted then.
 pub async fn post_take(
     ctx: &BotContext,
     room: &Room,
     user: &UserId,
     relation: Option<Answer>,
+    key: &SendKey,
 ) -> Result<bool> {
     let menu = {
         let state = ctx.state.lock().await;
@@ -577,7 +584,9 @@ pub async fn post_take(
         )
     };
     match menu {
-        Some(menu) => post_menu(ctx, room, menu, relation).await.map(|()| true),
+        Some(menu) => post_menu(ctx, room, menu, relation, key)
+            .await
+            .map(|()| true),
         None => Ok(false),
     }
 }
@@ -591,12 +600,15 @@ const TAKEN: &str = "✅ It's yours. Thanks! 💛";
 /// What a take menu says when there's nothing to take.
 pub const NOTHING_TO_TAKE: &str = "🤷 Nothing to take over in the next 3 weeks.";
 
-/// Post `menu` in `room` (as `relation`, if given) and seed its buttons.
+/// Post `menu` in `room` (as `relation`, if given, under `key`) and seed its
+/// buttons. Sent again under the same key, the server hands back the menu it
+/// has: that one stays.
 pub async fn post_menu(
     ctx: &BotContext,
     room: &Room,
     mut menu: TurnMenu,
     relation: Option<Answer>,
+    key: &SendKey,
 ) -> Result<()> {
     let in_cleaning_room = room.room_id() == ctx.room_id;
     let text = {
@@ -606,7 +618,7 @@ pub async fn post_menu(
     menu.rendered = text.clone();
     let names = crate::names::labels(ctx, room, &format::extract_mxids(&text)).await;
     let content = menu_message(&text, &names, relation);
-    let event_id = mxbot_common::send::post(room, &content, &SendKey::fresh()).await?;
+    let event_id = mxbot_common::send::post(room, &content, key).await?;
     let buttons = menu.turns.len();
     let kind = menu.kind;
     let replaced: Vec<(String, String)> = {
@@ -615,7 +627,9 @@ pub async fn post_menu(
         let replaced = state
             .turn_menus
             .iter()
-            .filter(|(_, m)| m.user_id == menu.user_id && m.kind == kind)
+            .filter(|(id, m)| {
+                m.user_id == menu.user_id && m.kind == kind && **id != event_id.as_str()
+            })
             .map(|(id, m)| (id.clone(), m.room_id.clone()))
             .collect();
         state
@@ -646,7 +660,7 @@ pub async fn post_menu(
         MenuKind::Take => &[CONFIRM],
     };
     let keys: Vec<&str> = NUMBERS[..buttons].iter().chain(actions).copied().collect();
-    let sent = mxbot_common::reaction::buttons(room, &event_id, &keys, &SendKey::fresh()).await;
+    let sent = mxbot_common::reaction::buttons(room, &event_id, &keys, &key.part("buttons")).await;
     for (key, result) in keys.iter().zip(sent) {
         if let Err(e) = result {
             tracing::warn!("Failed to seed {key} on a turn menu: {e}");
@@ -687,7 +701,7 @@ fn refreshed_message(
 enum AfterTake {
     Nothing,
     /// Tell the one who held it.
-    Notice(HelpRequest),
+    Notice(Box<HelpRequest>),
     /// A request got sorted: bring its message up to date.
     Sorted(String),
 }
@@ -717,7 +731,7 @@ fn take_from_menu(
     };
     let thanks = TAKEN.to_owned();
     let (feedback, after) = match outcome {
-        trades::TakeOver::Notice(req) => (thanks, AfterTake::Notice(*req)),
+        trades::TakeOver::Notice(req) => (thanks, AfterTake::Notice(req)),
         trades::TakeOver::Sorted(id) => (thanks, AfterTake::Sorted(id)),
         trades::TakeOver::Quiet => (thanks, AfterTake::Nothing),
         trades::TakeOver::Changed => {
@@ -746,7 +760,9 @@ fn take_from_menu(
 }
 
 /// A reaction on a turn menu: its owner's taps do things (and are taken
-/// back), anyone else's are ignored. Returns whether it was on a menu.
+/// back), anyone else's are ignored. Returns whether it was on a menu. What
+/// it sends goes out under `tap`, the tap's own key.
+#[allow(clippy::too_many_arguments)]
 pub async fn on_reaction(
     ctx: &BotContext,
     room: &Room,
@@ -755,6 +771,7 @@ pub async fn on_reaction(
     reacted_to: &str,
     key: &str,
     bot: &OwnedUserId,
+    tap: &SendKey,
 ) -> bool {
     let today = crate::state::today();
     let delete;
@@ -771,10 +788,17 @@ pub async fn on_reaction(
         if menu.user_id != sender.as_str() {
             return true;
         }
-        let tapped = tap(&state, &mut menu, key, today);
+        if menu.last_tap.as_deref() == Some(reaction_id.as_str()) {
+            // Carried out already (handed over again after a crash): only take it away.
+            drop(state);
+            crate::onboarding::consume_tap(room, &reaction_id.to_owned(), bot).await;
+            return true;
+        }
+        let tapped = self::tap(&state, &mut menu, key, today);
         if tapped == Tapped::Nothing {
             return true;
         }
+        menu.last_tap = Some(reaction_id.to_string());
         let after = match &tapped {
             Tapped::Take(t, expected) => {
                 take_from_menu(&mut state, &mut menu, t, expected.as_ref(), today)
@@ -804,7 +828,10 @@ pub async fn on_reaction(
                         AfterTake::Notice(req) => {
                             let slot = (req.group_id.clone(), req.slot_index, req.turn());
                             let holder = req.requester.clone();
-                            if trades::post_request(ctx, &main, req).await.is_none() {
+                            if trades::post_request(ctx, &main, *req, &tap.part("notice"))
+                                .await
+                                .is_none()
+                            {
                                 // Not told: a change notice tells them instead.
                                 let mut state = ctx.state.lock().await;
                                 let was = state.person_by_matrix_id(&holder).map(|p| p.id.clone());
@@ -840,7 +867,9 @@ pub async fn on_reaction(
         };
         let swap_only = req.swap_only;
         let posted = match room.client().get_room(&ctx.room_id) {
-            Some(main) => trades::post_request(ctx, &main, req).await.is_some(),
+            Some(main) => trades::post_request(ctx, &main, req, &tap.part("request"))
+                .await
+                .is_some(),
             None => false,
         };
         let feedback = match (posted, swap_only) {
@@ -864,7 +893,8 @@ pub async fn on_reaction(
         let menu_id = reacted_to.parse::<OwnedEventId>();
         match menu_id {
             Ok(id) => {
-                if let Err(e) = mxbot_common::send::redact(room, &id, None, &SendKey::fresh()).await
+                if let Err(e) =
+                    mxbot_common::send::redact(room, &id, None, &tap.part("remove-menu")).await
                 {
                     tracing::warn!("Failed to remove a used take menu: {e}");
                 }

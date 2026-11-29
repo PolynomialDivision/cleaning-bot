@@ -450,13 +450,15 @@ pub async fn welcome_if_new(ctx: &BotContext, room: &Room, user_id: &OwnedUserId
                 .any(|t| t.as_user_id() == Some(user_id.as_ref()))
             && crate::private::authorized(ctx, &candidate, user_id).await
         {
-            if let Err(e) = post_selector(ctx, &candidate, user_id.as_str(), true).await {
+            if let Err(e) =
+                post_selector(ctx, &candidate, user_id.as_str(), true, &SendKey::fresh()).await
+            {
                 tracing::error!("Private welcome failed: {e}");
             }
             return;
         }
     }
-    if let Err(e) = post_selector(ctx, room, user_id.as_str(), true).await {
+    if let Err(e) = post_selector(ctx, room, user_id.as_str(), true, &SendKey::fresh()).await {
         tracing::error!("Failed to welcome {user_id}: {e}");
     }
 }
@@ -481,6 +483,7 @@ pub async fn post_selector(
     room: &Room,
     user_id: &str,
     welcome: bool,
+    key: &SendKey,
 ) -> Result<()> {
     if room.room_id() != ctx.room_id {
         let user = OwnedUserId::try_from(user_id)?;
@@ -518,7 +521,7 @@ pub async fn post_selector(
     let key = if first_welcome {
         SendKey::stored(welcome_txn(&pending_key))
     } else {
-        SendKey::fresh()
+        key.clone()
     };
     let event_id = mxbot_common::send::post(room, &content, &key).await?;
     let numbers = selector.group_ids.len();
@@ -533,7 +536,7 @@ pub async fn post_selector(
         state.save(&ctx.state_path).await?;
     }
     let keys = &NUMBERS[..numbers];
-    let sent = reaction::buttons(room, &event_id, keys, &SendKey::fresh()).await;
+    let sent = reaction::buttons(room, &event_id, keys, &key.part("buttons")).await;
     for (number, result) in keys.iter().zip(sent) {
         if let Err(e) = result {
             tracing::warn!("Failed to seed {number} on a group selector: {e}");
@@ -577,7 +580,9 @@ pub async fn consume_tap(room: &Room, reaction_id: &OwnedEventId, bot: &OwnedUse
         );
         return;
     }
-    if let Err(e) = mxbot_common::send::redact(room, reaction_id, None, &SendKey::fresh()).await {
+    // Keyed by the tap: taken away once, also when the tap is handed over again.
+    let key = SendKey::new("cleaning:consume", reaction_id);
+    if let Err(e) = mxbot_common::send::redact(room, reaction_id, None, &key).await {
         tracing::warn!("Failed to clear a group selector tap: {e}");
     }
 }

@@ -162,6 +162,7 @@ pub(crate) async fn cmd_pdf(
     room: &Room,
     args: &[&str],
     answer_to: Option<Answer>,
+    key: &mxbot_common::send::SendKey,
 ) -> Result<Option<RoomMessageEventContent>> {
     if args
         .first()
@@ -314,7 +315,7 @@ pub(crate) async fn cmd_pdf(
 
     let mime: mime::Mime = "application/pdf".parse().expect("valid mime");
     let file = file_message(file_name, mime, pdf_bytes, answer_to.as_ref());
-    mxbot_common::send::post(room, &file, &mxbot_common::send::SendKey::fresh()).await?;
+    mxbot_common::send::post(room, &file, key).await?;
     Ok(None)
 }
 

@@ -427,7 +427,7 @@ pub(crate) async fn cmd_sos(
         .get_room(&ctx.room_id)
         .ok_or_else(|| anyhow::anyhow!("Cleaning room unavailable"))?;
     let request = crate::trades::new_request(&duty, sender.as_str(), None);
-    if crate::trades::post_request(ctx, &main, request)
+    if crate::trades::post_request(ctx, &main, request, &mxbot_common::send::SendKey::fresh())
         .await
         .is_none()
     {

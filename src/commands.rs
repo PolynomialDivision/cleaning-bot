@@ -151,7 +151,16 @@ pub async fn handle(
         };
         if let Some(count) = count {
             let relation = (room.room_id() == ctx.room_id).then(|| answer_to.clone());
-            if crate::turn_menu::post(ctx, room, sender, count, relation).await? {
+            if crate::turn_menu::post(
+                ctx,
+                room,
+                sender,
+                count,
+                relation,
+                &mxbot_common::send::SendKey::fresh(),
+            )
+            .await?
+            {
                 return Ok(None);
             }
         }
@@ -177,7 +186,17 @@ pub async fn handle(
                 .ok_or_else(|| anyhow::anyhow!("Cleaning room unavailable"))?;
             return cmd_announceweek(ctx, sender, &main).await;
         }
-        ("!plan", Some("pdf")) => return cmd_pdf(ctx, sender, room, rest, Some(answer_to)).await,
+        ("!plan", Some("pdf")) => {
+            return cmd_pdf(
+                ctx,
+                sender,
+                room,
+                rest,
+                Some(answer_to),
+                &mxbot_common::send::SendKey::fresh(),
+            )
+            .await
+        }
         ("!mygroups", _) => return cmd_mygroups(ctx, sender, room).await,
         ("!take" | "!takeover", _) => {
             return cmd_take(ctx, sender, room, &args, answer_to.clone()).await

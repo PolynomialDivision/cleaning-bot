@@ -648,7 +648,8 @@ All of this lives in `src/web.rs` and `src/web/`.
   as run with its first saved change, so one that failed before changing
   anything may run again. Replies are sent after saving; a crash in between
   loses the reply, not the change.
-- **The weekly plan, reminders, change notices and welcomes** are sent with fixed Matrix
+- **The weekly plan, reminders, change notices and welcomes**, and what the bot sends for a
+  tap (its answer, menu, request or question, keyed by the tap), are sent with fixed Matrix
   transaction IDs, so a retry after a crash returns the message already sent
   instead of posting it twice. That holds only while the homeserver remembers
   the transaction for the same device; after a new login or restoring an old

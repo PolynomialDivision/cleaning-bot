@@ -888,3 +888,420 @@ async fn only_messages_that_still_wait_for_taps_are_read_back() {
     assert_eq!(ids(CHAT), ["$selector"]);
     assert_eq!(ids(OTHER), Vec::<String>::new());
 }
+
+// ── A tap handed over twice ───────────────────────────────────────────────────
+//
+// The pipeline hands an event over again at the next start when the process ended after its
+// handler acted and before the ledger marked it done (`Origin::Resumed`). A second hand-over of
+// the same tap must do nothing more: no second answer or menu (what the bot sends again goes
+// out under the first one's transaction, which the homeserver answers with the event it has),
+// no second change of the plan.
+
+/// Answers each send and redaction with an event ID made from its transaction ID, as a
+/// homeserver answers a transaction it has seen with the event it made then.
+struct ByTransaction;
+
+impl wiremock::Respond for ByTransaction {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let txn = request.url.path().rsplit('/').next().unwrap_or_default();
+        wiremock::ResponseTemplate::new(200)
+            .set_body_json(json!({"event_id": format!("$tx-{txn}")}))
+    }
+}
+
+impl Bench {
+    /// From now on the server answers a send repeated under its transaction ID with the event
+    /// it made the first time.
+    async fn sends_by_transaction(&self) {
+        for path in [r"/send/[^/]+/[^/]+$", r"/redact/[^/]+/[^/]+$"] {
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::path_regex(path))
+                .respond_with(ByTransaction)
+                .with_priority(1)
+                .mount(self.server.server().server())
+                .await;
+        }
+    }
+
+    /// The bot's transactions so far (room and transaction ID), each once: what the server
+    /// keeps of its sends.
+    async fn transactions(&self) -> Vec<String> {
+        let mut seen = Vec::new();
+        for request in self
+            .server
+            .server()
+            .server()
+            .received_requests()
+            .await
+            .unwrap_or_default()
+        {
+            let path = request.url.path();
+            if request.method.as_str() != "PUT"
+                || !(path.contains("/send/") || path.contains("/redact/"))
+            {
+                continue;
+            }
+            let rooms = path.find("/rooms/").map_or(path, |i| &path[i + 7..]);
+            let room = rooms.split('/').next().unwrap_or_default();
+            let txn = path.rsplit('/').next().unwrap_or_default();
+            let key = format!("{room} {txn}");
+            if !seen.contains(&key) {
+                seen.push(key);
+            }
+        }
+        seen
+    }
+
+    /// Tap `id` (`sender`'s `key` on `target` in `room_id`) handed to the bot's handler, as at
+    /// a start after a crash: `Origin::Resumed`.
+    async fn hand_over(&self, room_id: &str, id: &str, sender: &str, target: &str, key: &str) {
+        let event = mxbot_common::dispatch::Event {
+            room: self.bot.client.get_room(room(room_id)).unwrap(),
+            event_id: eid(id),
+            sender: OwnedUserId::try_from(sender).unwrap(),
+            sent_at: MilliSecondsSinceUnixEpoch::now(),
+            encryption: None,
+            origin: mxbot_common::dispatch::Origin::Resumed,
+            console: false,
+            raw: reaction(id, sender, target, key),
+        };
+        let tap = mxbot_common::dispatch::Reaction {
+            target: eid(target),
+            key: key.to_owned(),
+        };
+        crate::on_reaction(
+            &self.ctx,
+            &OwnedUserId::try_from(BOT_USER).unwrap(),
+            event,
+            tap,
+        )
+        .await;
+    }
+
+    /// `sender`'s redaction `id` of `target` handed to the bot's handler twice (as
+    /// [`Self::twice`]): the second time neither sends nor changes anything.
+    async fn undo_twice(&self, id: &str, sender: &str, target: &str) {
+        let event = mxbot_common::dispatch::Event {
+            room: self.bot.client.get_room(room(HOUSE)).unwrap(),
+            event_id: eid(id),
+            sender: OwnedUserId::try_from(sender).unwrap(),
+            sent_at: MilliSecondsSinceUnixEpoch::now(),
+            encryption: None,
+            origin: mxbot_common::dispatch::Origin::Resumed,
+            console: false,
+            raw: redaction(id, sender, target, false),
+        };
+        let undo = mxbot_common::dispatch::Redaction {
+            target: Some(eid(target)),
+            reason: None,
+        };
+        crate::on_redaction(&self.ctx, event.clone(), undo.clone()).await;
+        let (transactions, st) = (self.transactions().await, self.plan_state().await);
+        crate::on_redaction(&self.ctx, event, undo).await;
+        assert_eq!(self.transactions().await, transactions, "{id}: sent again");
+        assert!(
+            self.plan_state().await == st,
+            "{id}: the state changed again"
+        );
+    }
+
+    /// The state as saved, without when it was saved.
+    async fn plan_state(&self) -> Value {
+        let mut st = serde_json::to_value(self.state().await).unwrap();
+        st.as_object_mut().unwrap().remove("last_modified");
+        st
+    }
+
+    /// [`Self::hand_over`] twice: the second time must neither send nor change anything. What
+    /// the first sent, one line each.
+    async fn twice(
+        &self,
+        room_id: &str,
+        id: &str,
+        sender: &str,
+        target: &str,
+        key: &str,
+    ) -> Vec<String> {
+        self.sent().await;
+        self.hand_over(room_id, id, sender, target, key).await;
+        let first = self.sends().await;
+        let (transactions, st) = (self.transactions().await, self.plan_state().await);
+        self.hand_over(room_id, id, sender, target, key).await;
+        let again = self.transactions().await;
+        assert_eq!(
+            &again[..],
+            &transactions[..],
+            "{id} {key}: sent again, after {first:?}"
+        );
+        assert!(
+            self.plan_state().await == st,
+            "{id} {key}: the state changed again"
+        );
+        first
+    }
+}
+
+/// The open request Alice's 🆘 made (its event ID).
+async fn alices_request(b: &Bench) -> String {
+    let st = b.state().await;
+    let ids: Vec<&String> = st.help_requests.keys().collect();
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    ids[0].clone()
+}
+
+#[tokio::test]
+async fn a_tick_or_a_photo_answer_handed_over_twice_counts_once() {
+    let b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+
+    // Bob's ✅ (no turn of his): told once
+    let first = b.twice(HOUSE, "$bob-tick", BOB, REMINDER, "✅").await;
+    assert_eq!(
+        first,
+        ["house say bob 🤷 You have no open turn this week, nothing to mark."]
+    );
+
+    // Alice's ✅ on the plan: done, once
+    b.twice(HOUSE, "$alice-tick", ALICE, PLAN, "✅").await;
+    assert!(b.done().await);
+    assert_eq!(b.state().await.reaction_dones.len(), 1);
+
+    // ❌ on a photo's preview: answered once
+    b.ctx.state.lock().await.paper_scans.insert(
+        "$preview".into(),
+        crate::paper::Proposal {
+            document: "doc".into(),
+            page: 0,
+            user: ALICE.into(),
+            room: HOUSE.into(),
+            source_event: "$photo".into(),
+            changes: Vec::new(),
+            created: chrono::Utc::now(),
+            result: None,
+        },
+    );
+    let first = b.twice(HOUSE, "$cancel", ALICE, "$preview", "❌").await;
+    assert_eq!(count(&first, "house say "), 1, "{first:?}");
+    assert!(b.state().await.paper_scans["$preview"].result.is_some());
+}
+
+#[tokio::test]
+async fn a_give_away_handed_over_twice_asks_once() {
+    let b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+
+    // Alice's 🆘 on the reminder: one request, no "you already asked"
+    b.twice(HOUSE, "$sos", ALICE, REMINDER, "🆘").await;
+    let request = alices_request(&b).await;
+
+    // her own 🙋 on it: told once that it is hers
+    let first = b.twice(HOUSE, "$own-take", ALICE, &request, "🙋").await;
+    assert_eq!(count(&first, "house say alice 🙃"), 1, "{first:?}");
+
+    // Bob's 🙋: one question; his ✅ on it: the turn is his, once
+    b.twice(HOUSE, "$take", BOB, &request, "🙋").await;
+    let card: String = b.state().await.confirm_cards.keys().next().unwrap().clone();
+    b.twice(HOUSE, "$yes", BOB, &card, "✅").await;
+    assert_eq!(b.holder().await, BOB);
+
+    // Bob's ↩️: too late, the turn has started; told once
+    let first = b.twice(HOUSE, "$back", BOB, &request, "↩️").await;
+    assert_eq!(first, ["house say bob ⌛ Too late, it has started."]);
+    assert_eq!(b.holder().await, BOB);
+}
+
+#[tokio::test]
+async fn a_swap_question_whose_turn_changed_is_not_confirmed_by_its_tap_handed_over_again() {
+    let b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+
+    // Alice asks for a swap (🔄 on the plan): one request
+    b.twice(HOUSE, "$swap", ALICE, PLAN, "🔄").await;
+    let request = alices_request(&b).await;
+    // Bob's 🔄 on it: a question showing the turn he gives, which then changed
+    b.twice(HOUSE, "$offer", BOB, &request, "🔄").await;
+    let card: String = {
+        let mut st = b.ctx.state.lock().await;
+        let (id, card) = st.confirm_cards.iter_mut().next().unwrap();
+        card.give = None;
+        id.clone()
+    };
+    // his ✅: the question says it changed; the same ✅ again is no confirmation
+    b.twice(HOUSE, "$yes", BOB, &card, "✅").await;
+    let st = b.state().await;
+    assert!(st.confirm_cards[&card].note.is_some());
+    assert_eq!(st.help_requests[&request].status, state::HelpStatus::Open);
+    assert_eq!(b.holder().await, ALICE);
+
+    // Alice's ↩️: withdrawn, once
+    b.twice(HOUSE, "$withdraw", ALICE, &request, "↩️").await;
+    assert_eq!(
+        b.state().await.help_requests[&request].status,
+        state::HelpStatus::Withdrawn
+    );
+}
+
+#[tokio::test]
+async fn a_menu_or_board_tap_handed_over_twice_posts_once() {
+    let b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+    let menus = |st: &State, who: &str| -> Vec<String> {
+        st.turn_menus
+            .iter()
+            .filter(|(_, m)| m.user_id == who)
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+
+    // 📅 on the help board: one menu of Alice's turns
+    let first = b.twice(HOUSE, "$board-next", ALICE, BOARD, "📅").await;
+    assert_eq!(
+        count(&first, "house say 📅 Your next turns"),
+        1,
+        "{first:?}"
+    );
+    let menu = menus(&b.state().await, ALICE);
+    assert_eq!(menu.len(), 1);
+    // 📋: the plan, once
+    let first = b.twice(HOUSE, "$board-plan", ALICE, BOARD, "📋").await;
+    assert_eq!(count(&first, "house say alice"), 1, "{first:?}");
+
+    // on the menu: 1️⃣ picks her turn, 🆘 asks the room, each once; the menu keeps saying so
+    b.twice(HOUSE, "$pick", ALICE, &menu[0], "1️⃣").await;
+    b.twice(HOUSE, "$ask", ALICE, &menu[0], "🆘").await;
+    alices_request(&b).await;
+    let feedback = b.state().await.turn_menus[&menu[0]].feedback.clone();
+    assert!(
+        feedback
+            .as_deref()
+            .is_some_and(|f| f.starts_with("🆘 Asked")),
+        "{feedback:?}"
+    );
+
+    // Bob's 🙋 on the plan: one menu of turns to take over, under the plan
+    b.twice(HOUSE, "$take-menu", BOB, PLAN, "🙋").await;
+    let take = menus(&b.state().await, BOB);
+    assert_eq!(take.len(), 1);
+    // 1️⃣ and ✅ there: Alice's turn is his, once (the menu goes)
+    b.twice(HOUSE, "$take-pick", BOB, &take[0], "1️⃣").await;
+    b.twice(HOUSE, "$take-yes", BOB, &take[0], "✅").await;
+    assert_eq!(b.holder().await, BOB);
+}
+
+#[tokio::test]
+async fn a_selector_tap_an_early_swap_undo_or_an_undo_handed_over_twice_counts_once() {
+    let b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+    let (year, week) = state::current_iso_week();
+    let next = state::add_weeks(year, week, 1);
+    let mut kitchen = CleaningGroup::new("Kitchen");
+    kitchen.rhythm.every_weeks = Some(1);
+    {
+        let mut st = b.ctx.state.lock().await;
+        st.cleaning_groups.push(kitchen.clone());
+        st.group_selectors.insert(
+            "$selector".into(),
+            state::GroupSelector {
+                user_id: ALICE.into(),
+                room_id: HOUSE.into(),
+                group_ids: vec![kitchen.id.clone()],
+                ..Default::default()
+            },
+        );
+        // Bob cleaned early: Alice was moved to his turn next week (by hand here)
+        let (alice, bob) = (st.persons[0].id.clone(), st.persons[1].id.clone());
+        st.early_swaps.insert(
+            "$early".into(),
+            state::EarlySwap {
+                trade: state::Trade {
+                    changes: vec![state::Reassignment {
+                        group_id: b.group.id.clone(),
+                        slot_index: 0,
+                        iso_year: next.0,
+                        iso_week: next.1,
+                        shift: 0,
+                        from: Some(alice),
+                        from_source: AssignmentSource::RoundRobin,
+                        to: Some(bob),
+                        cleaned: false,
+                    }],
+                    undone: false,
+                },
+                cleaner: BOB.into(),
+                moved: vec![ALICE.into()],
+                reaction_id: None,
+                rendered: String::new(),
+            },
+        );
+    }
+
+    // 1️⃣ on her selector: she joins the kitchen, once
+    b.twice(HOUSE, "$tap", ALICE, "$selector", "1️⃣").await;
+    let st = b.state().await;
+    assert!(st.is_member(&kitchen.id, &st.persons[0].id));
+    assert_eq!(st.group_selectors["$selector"].taps.len(), 1);
+
+    // ↩️ on the early swap: swapped back, once
+    b.twice(HOUSE, "$early-back", BOB, "$early", "↩️").await;
+    assert!(b.state().await.early_swaps["$early"].trade.undone);
+
+    // taken back, each twice: Alice's 🆘 is withdrawn once, her ✅ undone once, her selector
+    // tap undone once (she leaves the kitchen again)
+    b.deliver(HOUSE, vec![reaction("$sos", ALICE, REMINDER, "🆘")])
+        .await;
+    let request = alices_request(&b).await;
+    b.undo_twice("$undo-sos", ALICE, "$sos").await;
+    assert_eq!(
+        b.state().await.help_requests[&request].status,
+        state::HelpStatus::Withdrawn
+    );
+    b.deliver(HOUSE, vec![reaction("$tick", ALICE, PLAN, "✅")])
+        .await;
+    assert!(b.done().await);
+    b.undo_twice("$undo-tick", ALICE, "$tick").await;
+    assert!(!b.done().await);
+    b.undo_twice("$undo-tap", ALICE, "$tap").await;
+    let st = b.state().await;
+    assert!(!st.is_member(&kitchen.id, &st.persons[0].id));
+}
+
+#[tokio::test]
+async fn a_board_tap_is_taken_away_where_the_bot_may_redact() {
+    let b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+
+    // Without the room's power levels (and its creation, which they need) in the bot's store,
+    // the bot does not know it may redact: the tap stays.
+    b.deliver(HOUSE, vec![reaction("$plan-1", ALICE, BOARD, "📋")])
+        .await;
+    let sent = b.sends().await;
+    assert_eq!(count(&sent, "house redact"), 0, "{sent:?}");
+
+    // The room as made, and the bot's power to redact what others sent
+    b.deliver(
+        HOUSE,
+        vec![
+            raw(
+                json!({"type": "m.room.create", "state_key": "", "sender": ADMIN,
+                       "event_id": "$create",
+                       "content": {"creator": ADMIN, "room_version": "10"}}),
+            ),
+            raw(
+                json!({"type": "m.room.power_levels", "state_key": "", "sender": ADMIN,
+                       "event_id": "$power",
+                       "content": {"users": {ADMIN: 100, BOT_USER: 50}, "redact": 50}}),
+            ),
+        ],
+    )
+    .await;
+    b.deliver(HOUSE, vec![reaction("$plan-2", ALICE, BOARD, "📋")])
+        .await;
+    let sent = b.sends().await;
+    assert_eq!(count(&sent, "house say alice"), 1, "{sent:?}");
+    assert_eq!(count(&sent, "house redact $plan-2"), 1, "{sent:?}");
+
+    // handed over again: taken away under the same transaction
+    let before = b.transactions().await;
+    b.hand_over(HOUSE, "$plan-2", ALICE, BOARD, "📋").await;
+    assert_eq!(b.transactions().await, before);
+}
