@@ -1342,3 +1342,93 @@ async fn consume_tap_takes_a_tap_away_only_with_the_power_to_redact() {
     crate::onboarding::consume_tap(&house, &eid("$other"), &bot).await;
     assert_eq!(b.transactions().await.len(), before.len() + 1);
 }
+
+#[tokio::test]
+async fn the_other_board_buttons_and_a_photo_tick_handed_over_twice_do_it_once() {
+    let b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+
+    // 👥 her groups, 🙋 turns to take over, 💬 a private chat: each once
+    for (id, key) in [
+        ("$board-groups", "👥"),
+        ("$board-take", "🙋"),
+        ("$board-chat", "💬"),
+    ] {
+        let first = b.twice(HOUSE, id, ALICE, BOARD, key).await;
+        assert!(!first.is_empty(), "{key}: nothing done");
+    }
+
+    // 📄 the plan as PDF: sent once. The second hand-over renders it again and keeps that
+    // document's mapping for scans too, though the server hands back the file sent first:
+    // an unused entry in `paper_documents`, nothing else.
+    let without_documents = |mut st: Value| {
+        st.as_object_mut().unwrap().remove("paper_documents");
+        st
+    };
+    b.sent().await;
+    b.hand_over(HOUSE, "$board-pdf", ALICE, BOARD, "📄").await;
+    let first = b.sends().await;
+    assert_eq!(count(&first, "house m.room.message"), 0, "{first:?}");
+    assert_eq!(first.len(), 1, "{first:?}");
+    let (transactions, st) = (b.transactions().await, b.plan_state().await);
+    b.hand_over(HOUSE, "$board-pdf", ALICE, BOARD, "📄").await;
+    assert_eq!(b.transactions().await, transactions, "📄: sent again");
+    assert!(without_documents(b.plan_state().await) == without_documents(st));
+    assert_eq!(b.state().await.paper_documents.len(), 2);
+
+    // ✅ on a photo's preview: applied and answered once
+    b.ctx.state.lock().await.paper_scans.insert(
+        "$preview".into(),
+        crate::paper::Proposal {
+            document: "doc".into(),
+            page: 0,
+            user: ALICE.into(),
+            room: HOUSE.into(),
+            source_event: "$photo".into(),
+            changes: Vec::new(),
+            created: chrono::Utc::now(),
+            result: None,
+        },
+    );
+    let first = b.twice(HOUSE, "$apply", ALICE, "$preview", "✅").await;
+    assert_eq!(count(&first, "house say * 📷"), 1, "{first:?}");
+    assert!(b.state().await.paper_scans["$preview"].result.is_some());
+}
+
+#[tokio::test]
+async fn a_give_away_on_the_plan_with_two_turns_handed_over_twice_posts_one_menu() {
+    let b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+    // Alice also has this week's kitchen turn: 🆘 on the plan asks which one
+    {
+        let mut st = b.ctx.state.lock().await;
+        let alice = st.persons[0].id.clone();
+        let mut kitchen = CleaningGroup::new("Kitchen");
+        kitchen.rhythm.every_weeks = Some(1);
+        kitchen.member_ids = vec![alice.clone()];
+        st.cleaning_groups.push(kitchen.clone());
+        let (year, week) = state::current_iso_week();
+        st.apply_event(DomainEvent::SlotAssigned {
+            group_id: kitchen.id.clone(),
+            slot_index: 0,
+            iso_year: year,
+            iso_week: week,
+            shift: 0,
+            person_id: Some(alice),
+            source: AssignmentSource::RoundRobin,
+            actor_id: None,
+            previous_person_id: None,
+        })
+        .unwrap();
+    }
+    let first = b.twice(HOUSE, "$sos-plan", ALICE, PLAN, "🆘").await;
+    let st = b.state().await;
+    assert!(st.help_requests.is_empty(), "{:?}", st.help_requests);
+    let menus: Vec<_> = st
+        .turn_menus
+        .values()
+        .filter(|m| m.user_id == ALICE)
+        .collect();
+    assert_eq!(menus.len(), 1, "{first:?}");
+    assert_eq!(count(&first, "house say "), 1, "{first:?}");
+}
