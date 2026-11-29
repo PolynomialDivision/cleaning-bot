@@ -169,6 +169,22 @@ pub fn keepable(state: &State, trade: &Trade, today: NaiveDate) -> bool {
         })
 }
 
+/// Whether a tap on request `req` still does something today: open, it can be taken (🙋, 🔄)
+/// or withdrawn (↩️); handed over, ↩️ undoes it while that can still go back (as `back`).
+pub fn awaits_taps(state: &State, req: &HelpRequest, today: NaiveDate) -> bool {
+    match req.status {
+        HelpStatus::Open => true,
+        HelpStatus::Taken | HelpStatus::Swapped => req.trade.as_ref().is_some_and(|trade| {
+            if req.unasked {
+                keepable(state, trade, today)
+            } else {
+                undoable(state, trade, today)
+            }
+        }),
+        HelpStatus::Withdrawn | HelpStatus::Closed => false,
+    }
+}
+
 /// Hand everything back, if `undoable`. Returns whether it did.
 fn undo(state: &mut State, trade: &mut Trade, actor: &str, today: NaiveDate) -> Result<bool> {
     if !undoable(state, trade, today) {

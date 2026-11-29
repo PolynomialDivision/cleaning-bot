@@ -239,6 +239,15 @@ fn row(state: &State, menu: &TurnMenu, t: &MenuTurn, today: NaiveDate) -> Row {
     }
 }
 
+/// Whether a number on `menu` still picks something today: one of its turns is open (theirs
+/// and not over, or someone else's to take).
+pub fn live(state: &State, menu: &TurnMenu, today: NaiveDate) -> bool {
+    menu.turns.iter().any(|t| match menu.kind {
+        MenuKind::Mine => matches!(row(state, menu, t, today), Row::Open | Row::Asked { .. }),
+        MenuKind::Take => matches!(take_row(state, menu, t, today), TakeRow::Open { .. }),
+    })
+}
+
 /// "2nd Floor / Tannhof · Thu–Sun (8 – 11 Oct)".
 fn label(d: &Duty) -> String {
     format!("{} · {}", d.place(), trades::when(d))

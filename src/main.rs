@@ -394,6 +394,9 @@ async fn takes(ctx: &BotContext, event: &Event, kind: Kind) -> bool {
 ///
 /// What the bot's registers knew as carried out (`State::help_taps`, `State::trade_taps`) is
 /// handled before for the pipeline's ledger; the registers stay in `state.json` as they were.
+///
+/// Taps missed while the bot was down or in a gap of the sync are read back from the messages
+/// that still wait for them (`reactions::awaited`), at the start and after each gap.
 async fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
     let handled_before: Vec<OwnedEventId> = {
         let state = ctx.state.lock().await;
@@ -407,6 +410,22 @@ async fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
     bot.inbound()
         .lanes(Lanes::One)
         .handled_before(handled_before)
+        .recover_reactions({
+            let ctx = ctx.clone();
+            move |room: OwnedRoomId| {
+                let ctx = ctx.clone();
+                async move {
+                    let state = ctx.state.lock().await;
+                    reactions::awaited(
+                        &state,
+                        &ctx.room_id,
+                        &room,
+                        state::today(),
+                        state::current_iso_week(),
+                    )
+                }
+            }
+        })
         .rooms(Rooms::check_kind({
             let ctx = ctx.clone();
             move |event: Event, kind: Kind| {

@@ -658,6 +658,10 @@ All of this lives in `src/web.rs` and `src/web/`.
   content, 30 days). A redaction that arrives before its reaction still wins. Taking a
   ✅ back never undoes a done mark made later by other means (for ✅ given
   before this version, a later mark by the same person can still go with it).
+  Taps missed while the bot was down or in a gap of its sync are read back after the restart or
+  the gap from the messages that still wait for them (this and last week's plan and reminders
+  while a turn is open, help boards, live selectors and menus, open requests and questions,
+  early swaps that can still go back, photo proposals), from the ledger's first start on.
 - Matrix events come through mxbot-common's inbound pipeline, never in the sync loop, in one
   queue for the whole bot: commands, reactions, redactions and joins run one at a time, in the
   order they came, across rooms. They and the scheduler, the directory and the calendars wait

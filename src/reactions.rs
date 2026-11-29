@@ -15,13 +15,129 @@
 //! restart: doesn't count. The bot's own redactions (it clears consumed
 //! taps, see `onboarding::consume_tap`) never get here.
 
-use mxbot_common::matrix_sdk::ruma::RoomId;
+use chrono::NaiveDate;
+use mxbot_common::matrix_sdk::ruma::{OwnedEventId, RoomId};
 
 use crate::{
     onboarding,
-    state::{MarkedDuty, ReactionDone, State},
+    state::{CardStatus, HelpStatus, MarkedDuty, ReactionDone, State},
     BotContext,
 };
+
+/// The bot's messages in `room` whose reactions it still acts on (`today`, in `this_week`):
+/// what the inbound pipeline reads back after a restart or a gap in the sync, one request
+/// each. In any room: live group selectors and turn menus, photo proposals waiting for ✅ or
+/// ❌. In the cleaning room besides: the plans and reminders of this week (and of last week
+/// while one of its turns is still open), the help boards, the requests, questions and early
+/// swaps a tap still changes. Settled ones are left out.
+pub fn awaited(
+    state: &State,
+    cleaning_room: &RoomId,
+    room: &RoomId,
+    today: NaiveDate,
+    this_week: (i32, u32),
+) -> Vec<OwnedEventId> {
+    let mut ids: Vec<&str> = Vec::new();
+    ids.extend(
+        state
+            .group_selectors
+            .iter()
+            .filter(|(_, s)| {
+                if s.room_id.is_empty() {
+                    room == cleaning_room
+                } else {
+                    s.room_id == room.as_str()
+                }
+            })
+            .map(|(id, _)| id.as_str()),
+    );
+    ids.extend(
+        state
+            .turn_menus
+            .iter()
+            .filter(|(_, m)| m.room_id == room.as_str() && crate::turn_menu::live(state, m, today))
+            .map(|(id, _)| id.as_str()),
+    );
+    ids.extend(
+        state
+            .paper_scans
+            .iter()
+            .filter(|(_, p)| p.room == room.as_str() && p.result.is_none())
+            .map(|(id, _)| id.as_str()),
+    );
+    if room == cleaning_room {
+        let last_week = crate::state::add_weeks(this_week.0, this_week.1, -1);
+        let last_week_open = week_open(state, last_week);
+        let current = |week: (i32, u32)| week == this_week || (week == last_week && last_week_open);
+        ids.extend(
+            state
+                .weekly_plan_event_ids
+                .iter()
+                .filter(|(_, week)| current(**week))
+                .map(|(id, _)| id.as_str()),
+        );
+        ids.extend(
+            state
+                .reminder_messages
+                .iter()
+                .filter(|(_, r)| current((r.iso_year, r.iso_week)))
+                .map(|(id, _)| id.as_str()),
+        );
+        ids.extend(state.help_boards.iter().map(String::as_str));
+        ids.extend(
+            state
+                .help_requests
+                .iter()
+                .filter(|(_, r)| crate::trades::awaits_taps(state, r, today))
+                .map(|(id, _)| id.as_str()),
+        );
+        ids.extend(
+            state
+                .confirm_cards
+                .iter()
+                .filter(|(_, c)| {
+                    c.status == CardStatus::Asking
+                        && state
+                            .help_requests
+                            .get(&c.request_id)
+                            .is_some_and(|r| r.status == HelpStatus::Open)
+                })
+                .map(|(id, _)| id.as_str()),
+        );
+        ids.extend(
+            state
+                .early_swaps
+                .iter()
+                .filter(|(_, s)| crate::trades::undoable(state, &s.trade, today))
+                .map(|(id, _)| id.as_str()),
+        );
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .filter_map(|id| OwnedEventId::try_from(id).ok())
+        .collect()
+}
+
+/// Whether a turn of `week` someone holds is not done yet: a ✅ on that week's plan or
+/// reminders still marks it.
+fn week_open(state: &State, (year, week): (i32, u32)) -> bool {
+    state
+        .cleaning_groups
+        .iter()
+        .filter(|g| g.is_active)
+        .any(|group| {
+            state
+                .turns_in_week(group, year, week)
+                .into_iter()
+                .any(|turn| {
+                    State::slot_indices(group).any(|slot| {
+                        state.slot_assignee(group, slot, turn).is_some()
+                            && !state.is_turn_slot_done(group, slot, turn)
+                    })
+                })
+        })
+}
 
 /// What a ✅ on a weekly plan did.
 #[derive(Debug, PartialEq)]

@@ -8,11 +8,19 @@
 use std::{collections::HashSet, sync::Arc, sync::Mutex as StdMutex};
 
 use mxbot_common::{
-    matrix_sdk::ruma::{
-        events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, OwnedEventId,
-        OwnedRoomId, OwnedUserId, RoomId, UserId,
+    dispatch::InboundBuilder,
+    matrix_sdk::{
+        ruma::{
+            events::{AnySyncTimelineEvent, AnyTimelineEvent},
+            serde::Raw,
+            MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
+        },
+        test_utils::mocks::RoomRelationsResponseTemplate,
     },
-    testing::{deliver, events, security, sync_timeline, wiremock, Homeserver, Sent, BOT_USER},
+    testing::{
+        deliver, deliver_after_gap, events, security, sync_timeline, wiremock, Homeserver, Sent,
+        BOT_USER,
+    },
     Bot,
 };
 use serde_json::{json, Value};
@@ -252,6 +260,11 @@ materialize_weeks = 4
 /// chat, receiving as `main` does. Alice and the bot are in the cleaning room as the server
 /// says; Bob is not asked about anywhere.
 async fn cleaning_bot() -> Bench {
+    cleaning_bot_with(|inbound| inbound).await
+}
+
+/// [`cleaning_bot`], its pipeline started through `first` (a clock in the past, say).
+async fn cleaning_bot_with(first: impl FnOnce(InboundBuilder) -> InboundBuilder) -> Bench {
     let server = Homeserver::new().await;
     let dir = tempfile::tempdir().unwrap();
     let bot = server
@@ -316,7 +329,12 @@ async fn cleaning_bot() -> Bench {
         logins: Default::default(),
         acting: None,
     };
-    let inbound = crate::inbound(&bot, &ctx).await.start().await.unwrap();
+    let inbound = first(crate::inbound(&bot, &ctx).await)
+        .start()
+        .await
+        .unwrap();
+    // the reactions read back at the start are in
+    inbound.settled().await;
     Bench {
         server,
         bot,
@@ -326,6 +344,26 @@ async fn cleaning_bot() -> Bench {
         looked: StdMutex::new(0),
         _dir: dir,
     }
+}
+
+/// [`cleaning_bot`] whose ledger was made `hours` ago, stopped then: not started again.
+async fn started_hours_ago(hours: u64) -> Bench {
+    let b = cleaning_bot_with(|inbound| {
+        inbound.clock(move || {
+            std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600)
+        })
+    })
+    .await;
+    b.sends().await;
+    b
+}
+
+/// [`cleaning_bot`] running for `hours` (its ledger made then): a recovery reads back what
+/// was sent since.
+async fn running_for_hours(hours: u64) -> Bench {
+    let mut b = started_hours_ago(hours).await;
+    b.restart().await;
+    b
 }
 
 impl Bench {
@@ -355,6 +393,44 @@ impl Bench {
         self.sent().await.iter().map(describe).collect()
     }
 
+    /// A gap in `room_id`'s sync: what the bot reads back is handled.
+    async fn after_gap(&self, room_id: &str) {
+        deliver_after_gap(
+            self.server.server(),
+            &self.bot.client,
+            &self.inbound,
+            room(room_id),
+            "before-the-gap",
+            vec![],
+        )
+        .await;
+    }
+
+    /// The process ends and starts again over the same store and ledger (the real clock).
+    async fn restart(&mut self) {
+        self.inbound.abort();
+        self.inbound = crate::inbound(&self.bot, &self.ctx)
+            .await
+            .start()
+            .await
+            .unwrap();
+        self.inbound.settled().await;
+    }
+
+    /// The server lists `reactions` as the reactions on `target`, the next time it is asked.
+    async fn lists(&self, target: &str, reactions: Vec<Raw<AnyTimelineEvent>>) {
+        self.server
+            .server()
+            .mock_room_relations()
+            // the bot logs in with the test homeserver's token, not the SDK mock's default
+            .expect_any_access_token()
+            .match_target_event(eid(target))
+            .ok(RoomRelationsResponseTemplate::default().events(reactions))
+            .mock_once()
+            .mount()
+            .await;
+    }
+
     async fn state(&self) -> State {
         self.ctx.state.lock().await.clone()
     }
@@ -380,6 +456,16 @@ impl Bench {
     async fn downloads(&self) -> usize {
         self.server.requests_to("/download/").await.len()
     }
+}
+
+/// Reaction `id` of `sender` with `key` on `target` in the cleaning room, sent `minutes` ago,
+/// as the server lists it (`/relations`).
+fn listed(id: &str, sender: &str, target: &str, key: &str, minutes: u64) -> Raw<AnyTimelineEvent> {
+    events(room(HOUSE), user(sender))
+        .server_ts(minutes_ago(minutes))
+        .reaction(eid(target), key)
+        .event_id(eid(id))
+        .into_raw_timeline()
 }
 
 fn count(sent: &[String], prefix: &str) -> usize {
@@ -672,4 +758,133 @@ async fn a_tick_the_server_sends_twice_is_answered_once() {
         b.sends().await,
         ["house say bob 🤷 You have no open turn this week, nothing to mark."]
     );
+}
+
+#[tokio::test]
+async fn ticks_in_a_gap_of_the_sync_count_once() {
+    let b = running_for_hours(1).await;
+    let ticks = || {
+        vec![
+            listed("$bob-tick", BOB, REMINDER, "✅", 2),
+            listed("$alice-tick", ALICE, REMINDER, "✅", 5),
+        ]
+    };
+
+    // a gap in the cleaning room with Alice's ✅ on this week's reminder in it, and Bob's (he
+    // has no turn this week): her turn is done, he is told he has nothing open
+    b.lists(REMINDER, ticks()).await;
+    b.after_gap(HOUSE).await;
+    assert!(b.done().await);
+    let sent = b.sends().await;
+    assert_eq!(count(&sent, "house say bob 🤷"), 1, "{sent:?}");
+
+    // the same two live, and in a second gap: nothing more
+    b.deliver(
+        HOUSE,
+        vec![
+            reaction("$alice-tick", ALICE, REMINDER, "✅"),
+            reaction("$bob-tick", BOB, REMINDER, "✅"),
+        ],
+    )
+    .await;
+    b.lists(REMINDER, ticks()).await;
+    b.after_gap(HOUSE).await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+    assert_eq!(b.state().await.reaction_dones.len(), 1);
+}
+
+#[tokio::test]
+async fn a_tick_given_while_the_bot_was_down_counts_unless_older_than_its_ledger() {
+    // the ledger's first start two hours ago; then the bot was down for an hour
+    let mut b = started_hours_ago(2).await;
+    b.lists(
+        REMINDER,
+        vec![
+            listed("$alice-tick", ALICE, REMINDER, "✅", 60),
+            listed("$bob-before", BOB, REMINDER, "✅", 180),
+        ],
+    )
+    .await;
+    b.restart().await;
+    // Alice's ✅ an hour old counts (no age limit); Bob's from before the ledger is not read
+    // back (it would be answered)
+    assert!(b.done().await);
+    let sent = b.sends().await;
+    assert_eq!(count(&sent, "house say bob"), 0, "{sent:?}");
+    assert_eq!(b.state().await.reaction_dones.len(), 1);
+}
+
+#[tokio::test]
+async fn a_give_away_and_a_board_tap_in_a_gap_are_carried_out() {
+    let b = running_for_hours(1).await;
+    b.lists(REMINDER, vec![listed("$sos", ALICE, REMINDER, "🆘", 3)])
+        .await;
+    b.lists(BOARD, vec![listed("$board-tap", ALICE, BOARD, "📅", 1)])
+        .await;
+    b.after_gap(HOUSE).await;
+    let st = b.state().await;
+    assert_eq!(st.help_requests.len(), 1);
+    assert_eq!(
+        st.help_requests.values().next().unwrap().trigger.as_deref(),
+        Some("$sos")
+    );
+    let sent = b.sends().await;
+    assert!(
+        sent.iter()
+            .any(|s| s == "house say 📅 Your next turns · alice"),
+        "{sent:?}"
+    );
+}
+
+#[tokio::test]
+async fn only_messages_that_still_wait_for_taps_are_read_back() {
+    let (mut st, group) = plan();
+    let (year, week) = state::current_iso_week();
+    let today = state::today();
+    // an old plan and reminder, three weeks ago
+    let old = state::add_weeks(year, week, -3);
+    st.weekly_plan_event_ids.insert("$old-plan".into(), old);
+    st.reminder_messages.insert(
+        "$old-reminder".into(),
+        ReminderMessage {
+            iso_year: old.0,
+            iso_week: old.1,
+            note: ReminderNote::StillOpen,
+            turns: vec![(group.id.clone(), 0)],
+            rendered: String::new(),
+            sent_on: None,
+        },
+    );
+    // Alice's request for this week's turn, open; one withdrawn
+    let duty = crate::commands::Duty {
+        group: group.clone(),
+        slot_index: 0,
+        turn: Turn::new(year, week, 0),
+    };
+    st.help_requests.insert(
+        "$open".into(),
+        crate::trades::new_request(&duty, ALICE, None),
+    );
+    let mut withdrawn = crate::trades::new_request(&duty, ALICE, None);
+    withdrawn.status = state::HelpStatus::Withdrawn;
+    st.help_requests.insert("$withdrawn".into(), withdrawn);
+    // a group selector in Alice's private chat
+    st.group_selectors.insert(
+        "$selector".into(),
+        state::GroupSelector {
+            user_id: ALICE.into(),
+            room_id: CHAT.into(),
+            group_ids: vec![group.id.clone()],
+            ..Default::default()
+        },
+    );
+    let ids = |room_id: &str| -> Vec<String> {
+        crate::reactions::awaited(&st, room(HOUSE), room(room_id), today, (year, week))
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    };
+    assert_eq!(ids(HOUSE), [BOARD, "$open", PLAN, REMINDER]);
+    assert_eq!(ids(CHAT), ["$selector"]);
+    assert_eq!(ids(OTHER), Vec::<String>::new());
 }
