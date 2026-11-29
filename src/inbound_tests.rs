@@ -12,7 +12,7 @@ use mxbot_common::{
         events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, OwnedEventId,
         OwnedRoomId, OwnedUserId, RoomId, UserId,
     },
-    testing::{events, security, sync_timeline, wiremock, Homeserver, Sent, BOT_USER},
+    testing::{deliver, events, security, sync_timeline, wiremock, Homeserver, Sent, BOT_USER},
     Bot,
 };
 use serde_json::{json, Value};
@@ -49,6 +49,7 @@ struct Bench {
     server: Homeserver,
     bot: Bot,
     ctx: BotContext,
+    inbound: mxbot_common::dispatch::Inbound,
     group: CleaningGroup,
     /// How many of the server's sends the test has looked at.
     looked: StdMutex<usize>,
@@ -315,11 +316,12 @@ async fn cleaning_bot() -> Bench {
         logins: Default::default(),
         acting: None,
     };
-    crate::install_handlers(&bot, &ctx);
+    let inbound = crate::inbound(&bot, &ctx).await.start().await.unwrap();
     Bench {
         server,
         bot,
         ctx,
+        inbound,
         group,
         looked: StdMutex::new(0),
         _dir: dir,
@@ -329,14 +331,14 @@ async fn cleaning_bot() -> Bench {
 impl Bench {
     /// `events` in `room`, one sync, handled.
     async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
-        sync_timeline(
+        deliver(
             self.server.server(),
             &self.bot.client,
+            &self.inbound,
             room(room_id),
             events,
         )
         .await;
-        self.server.settle().await;
     }
 
     /// What the bot sent since the last look.
@@ -656,5 +658,18 @@ async fn a_tap_the_bots_registers_know_is_not_carried_out_again() {
         sent.first().map(String::as_str),
         Some("house say 📅 Your next turns · alice"),
         "{sent:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_tick_the_server_sends_twice_is_answered_once() {
+    let b = cleaning_bot().await;
+    b.deliver(HOUSE, vec![reaction("$bob-tick", BOB, REMINDER, "✅")])
+        .await;
+    b.deliver(HOUSE, vec![reaction("$bob-tick", BOB, REMINDER, "✅")])
+        .await;
+    assert_eq!(
+        b.sends().await,
+        ["house say bob 🤷 You have no open turn this week, nothing to mark."]
     );
 }

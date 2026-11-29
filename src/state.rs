@@ -470,6 +470,10 @@ impl RecentIds {
         self.0.iter().any(|seen| seen == id)
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
     /// Remember `id`; false when it was already known.
     pub fn insert(&mut self, id: String) -> bool {
         if self.contains(&id) {
@@ -579,7 +583,9 @@ pub struct State {
     /// Help boards (`!help post`) by event ID: reactions on them are buttons.
     #[serde(default)]
     pub help_boards: HashSet<String>,
-    /// Help board taps already carried out, by reaction event ID.
+    /// Help board taps carried out, by reaction event ID: the bot's register until the
+    /// inbound pipeline's ledger took over. Read once at each start into the ledger
+    /// (`handled_before`), no longer written; kept so an older image finds it.
     #[serde(default)]
     pub help_taps: RecentIds,
     /// Early-✅ swaps by the event ID of the message telling the one moved.
@@ -588,8 +594,8 @@ pub struct State {
     /// "Who steps in?" requests by event ID.
     #[serde(default)]
     pub help_requests: HashMap<String, HelpRequest>,
-    /// 🆘 / 🙋 / 🔄 / ↩️ reactions and turn menu taps already carried out,
-    /// by event ID.
+    /// 🆘 / 🙋 / 🔄 / ↩️ reactions and turn menu taps carried out, by event ID: as
+    /// `help_taps`, read into the ledger at each start, no longer written.
     #[serde(default)]
     pub trade_taps: RecentIds,
     /// Turn menus by event ID. The latest one per user and kind.

@@ -5,24 +5,10 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use mxbot_common::{
-    admin::Dispatch,
-    matrix_sdk::{
-        deserialized_responses::EncryptionInfo,
-        ruma::{
-            events::{
-                reaction::OriginalSyncReactionEvent,
-                room::{
-                    member::{MembershipState, OriginalSyncRoomMemberEvent},
-                    message::{
-                        MessageType, OriginalSyncRoomMessageEvent, Relation,
-                        RoomMessageEventContent,
-                    },
-                    redaction::OriginalSyncRoomRedactionEvent,
-                },
-            },
-            OwnedRoomId, OwnedUserId, UserId,
-        },
-        Client, Room, RoomState,
+    dispatch::{Event, InboundBuilder, Kind, Lanes, Member, Reaction, Redaction, Rooms, Said},
+    matrix_sdk::ruma::{
+        events::room::message::{MessageType, RoomMessageEventContent},
+        EventId, OwnedEventId, OwnedRoomId, OwnedUserId, UserId,
     },
     supervise::{supervise, supervise_ticking},
     Bot,
@@ -82,19 +68,23 @@ fn migrate_rhythms(state: &mut State, interval_weeks: u32) -> bool {
 /// every client, or, when it was written in a thread, in that thread.
 /// (Answers used to go into a thread always, which some clients tuck away
 /// behind a reply counter.)
-fn answer_relation(ev: &OriginalSyncRoomMessageEvent) -> commands::Answer {
-    match &ev.content.relates_to {
-        Some(Relation::Thread(thread)) => commands::Answer::InThread {
-            root: thread.event_id.clone(),
-            to: ev.event_id.clone(),
+fn answer_relation(said: &Said, event_id: &EventId) -> commands::Answer {
+    match said.thread_root() {
+        Some(root) => commands::Answer::InThread {
+            root: root.clone(),
+            to: event_id.to_owned(),
         },
-        _ => commands::Answer::Reply(ev.event_id.clone()),
+        None => commands::Answer::Reply(event_id.to_owned()),
     }
 }
 
 #[derive(Clone)]
 pub struct BotContext {
     pub state: Arc<Mutex<State>>,
+    /// One change of the plan at a time, across steps that wait on Matrix: the inbound
+    /// handlers (one queue, `inbound`) against the scheduler's rounds, the reconcile at
+    /// start-up, the directory's rounds and the calendars' bookkeeping; and one photo at a time
+    /// (`paper::image`). The website only reads, under `state`.
     pub operations: Arc<Mutex<()>>,
     pub state_path: PathBuf,
     pub config: Arc<Config>,
@@ -146,6 +136,7 @@ impl BotContext {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    mxbot_common::health::check_if_asked();
     mxbot_common::logging::init("cleaning_bot");
 
     let config: Config =
@@ -304,10 +295,13 @@ async fn main() -> Result<()> {
         }
     }
 
-    install_handlers(&bot, &ctx);
+    // Commands, reactions, redactions and joins, off the sync loop (`inbound`).
+    let inbound = inbound(&bot, &ctx).await.start().await?;
 
     // ── Initial sync ──────────────────────────────────────────────────────────
     bot.initial_sync().await;
+    // What it brought is handled before the start-up below, as when the sync ran the handlers.
+    inbound.settled().await;
     info!("Initial sync complete");
     synced.store(true, std::sync::atomic::Ordering::Release);
 
@@ -354,474 +348,477 @@ async fn main() -> Result<()> {
     bot.run().await
 }
 
-/// The bot's Matrix event handlers: commands, reactions, redactions and joins.
-fn install_handlers(bot: &Bot, ctx: &BotContext) {
-    let client = bot.client.clone();
-    let bot_user_id = bot.user_id.clone();
-    // ── Message / command handler ─────────────────────────────────────────────
-    client.add_event_handler({
-        let ctx = ctx.clone();
-        let bot = bot.clone();
-        move |ev: OriginalSyncRoomMessageEvent,
-              room: Room,
-              client: Client,
-              encryption: Option<EncryptionInfo>| {
+/// The lines of a message that are commands (each starts with `!`), as written: the body as
+/// sent (a reply's quoted fallback has no such lines).
+fn command_lines(body: &str) -> Vec<&str> {
+    body.trim()
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('!'))
+        .collect()
+}
+
+/// Whether the bot takes `event` (of `kind`) from its room: anything from the cleaning room.
+/// From any other room only a resident's private chat counts, as the server confirms it
+/// (`private`), and of messages there only commands and pictures, the ones the bot acts on:
+/// other text and edits are not asked about. A join counts in every room (welcome and greeting
+/// look at the room themselves).
+async fn takes(ctx: &BotContext, event: &Event, kind: Kind) -> bool {
+    if event.room.room_id() == ctx.room_id {
+        return true;
+    }
+    match kind {
+        Kind::Member => true,
+        Kind::Edit => false,
+        Kind::Message | Kind::Command => {
+            let acts_on = event
+                .message_event()
+                .is_some_and(|ev| match &ev.content.msgtype {
+                    MessageType::Image(_) => true,
+                    MessageType::Text(text) => !command_lines(&text.body).is_empty(),
+                    _ => false,
+                });
+            acts_on && private::authorized(ctx, &event.room, &event.sender).await
+        }
+        Kind::Reaction | Kind::Redaction => {
+            private::authorized(ctx, &event.room, &event.sender).await
+        }
+    }
+}
+
+/// The bot's way in from Matrix (`mxbot_common::dispatch`): commands and pictures, reactions,
+/// redactions and joins, from the rooms `takes` names. One queue for the whole bot: its plan is
+/// one state across all rooms, and the handlers change it in steps that must not interleave
+/// (as when the sync ran them one after another). The scheduler, the directory and the
+/// calendars still meet the handlers at `BotContext::operations`.
+///
+/// What the bot's registers knew as carried out (`State::help_taps`, `State::trade_taps`) is
+/// handled before for the pipeline's ledger; the registers stay in `state.json` as they were.
+async fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
+    let handled_before: Vec<OwnedEventId> = {
+        let state = ctx.state.lock().await;
+        state
+            .help_taps
+            .iter()
+            .chain(state.trade_taps.iter())
+            .filter_map(|id| OwnedEventId::try_from(id).ok())
+            .collect()
+    };
+    bot.inbound()
+        .lanes(Lanes::One)
+        .handled_before(handled_before)
+        .rooms(Rooms::check_kind({
             let ctx = ctx.clone();
-            let bot = bot.clone();
-            async move {
-                if ev.sender == bot.user_id {
-                    return;
-                }
-                if room.state() != RoomState::Joined {
-                    return;
-                }
-                // Admin commands sent in a direct chat are answered there.
-                let admin_dm = match bot.admin.handle(&room, &ev, encryption.as_ref()).await {
-                    Dispatch::Handled => return,
-                    Dispatch::AdminDm => true,
-                    Dispatch::Continue => false,
-                };
-                // Editing a message doesn't run its commands again.
-                if matches!(ev.content.relates_to, Some(Relation::Replacement(_))) {
-                    return;
-                }
-                // The resident, whichever of their accounts wrote (`directory`).
-                // `ev.sender` stays the account, for the private-chat checks and for
-                // admin rights (`BotContext::acting`).
-                let ctx = ctx.acting_as(&ev.sender);
-                let sender = ctx.person_account(&ev.sender).await;
-                if let MessageType::Image(ref image) = ev.content.msgtype {
-                    if let Err(e) = paper::image(&ctx, &room, &sender, &ev.event_id, image).await {
-                        error!("Paper scan failed: {e}");
-                    }
-                    return;
-                }
-                let MessageType::Text(ref text) = ev.content.msgtype else {
-                    return;
-                };
-                let body = text.body.trim();
-                let cmd_lines: Vec<&str> = body
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| l.starts_with('!'))
-                    .collect();
-                if cmd_lines.is_empty() {
-                    return;
-                }
-                // Outside the cleaning room: admins in their DM, or a resident
-                // in a verified private chat (see `private`): checked only
-                // for commands, as it asks the server for both rooms' members.
-                let private = room.room_id() != ctx.room_id;
-                if private && !admin_dm && !private::authorized(&ctx, &room, &ev.sender).await {
-                    return;
-                }
-                let _operation = ctx.operations.lock().await;
+            move |event: Event, kind: Kind| {
+                let ctx = ctx.clone();
+                async move { takes(&ctx, &event, kind).await }
+            }
+        }))
+        .on_message({
+            let ctx = ctx.clone();
+            move |event: Event, said: Said| {
+                let ctx = ctx.clone();
+                async move { on_message(&ctx, event, said).await }
+            }
+        })
+        .on_reaction({
+            let ctx = ctx.clone();
+            let bot_user_id = bot.user_id.clone();
+            move |event: Event, reaction: Reaction| {
+                let ctx = ctx.clone();
+                let bot_user_id = bot_user_id.clone();
+                async move { on_reaction(&ctx, &bot_user_id, event, reaction).await }
+            }
+        })
+        .on_redaction({
+            let ctx = ctx.clone();
+            move |event: Event, redaction: Redaction| {
+                let ctx = ctx.clone();
+                async move { on_redaction(&ctx, event, redaction).await }
+            }
+        })
+        .on_member({
+            let ctx = ctx.clone();
+            move |event: Event, member: Member| {
+                let ctx = ctx.clone();
+                async move { on_member(&ctx, event, member).await }
+            }
+        })
+}
 
-                let answer_to = answer_relation(&ev);
+/// Commands (every `!` line of a message) and pictures for the paper.
+async fn on_message(ctx: &BotContext, event: Event, said: Said) {
+    // An admin's `!` message in their direct chat (the console passed it): their commands,
+    // answered there. Anything else the console passed counts only as `takes` says, as it did
+    // before (only a `!` message made it the admin's).
+    let admin_dm = event.console && said.raw_body().trim().starts_with('!');
+    if event.console && !admin_dm && !takes(ctx, &event, Kind::Message).await {
+        return;
+    }
+    let room = &event.room;
+    let client = room.client();
+    // The resident, whichever of their accounts wrote (`directory`). `event.sender` stays the
+    // account, for the private-chat checks and for admin rights (`BotContext::acting`).
+    let ctx = ctx.acting_as(&event.sender);
+    let sender = ctx.person_account(&event.sender).await;
+    if let MessageType::Image(image) = said.msgtype() {
+        if let Err(e) = paper::image(&ctx, room, &sender, &event.event_id, image).await {
+            error!("Paper scan failed: {e}");
+        }
+        return;
+    }
+    if !said.is_text() {
+        return;
+    }
+    let cmd_lines = command_lines(said.raw_body());
+    if cmd_lines.is_empty() {
+        return;
+    }
+    let private = room.room_id() != ctx.room_id;
+    let _operation = ctx.operations.lock().await;
 
-                let mut replies: Vec<RoomMessageEventContent> = Vec::new();
-                for (index, line) in cmd_lines.into_iter().enumerate() {
-                    // A re-delivered message (sync after a restart) runs
-                    // each of its commands at most once.
-                    let key = format!("{}:{index}", ev.event_id);
-                    {
-                        let mut state = ctx.state.lock().await;
-                        if state.processed_commands.contains(&key) {
-                            continue;
-                        }
-                        state.active_command = Some(key.clone());
-                    }
-                    match commands::handle(&ctx, &sender, &room, line, answer_to.clone()).await {
-                        Ok(Some(reply)) => replies.push(reply),
-                        Err(e) if e.is::<mxbot_common::admin::NotAdmin>() => replies.push(
-                            format::content("❌ This command requires admin privileges."),
-                        ),
-                        Ok(None) => {}
-                        Err(e) => {
-                            // Marked processed only if it already saved a change.
-                            ctx.state.lock().await.active_command = None;
-                            error!("Command error: {e}");
-                            continue;
-                        }
-                    }
-                    let mut state = ctx.state.lock().await;
-                    state.active_command = None;
-                    state.processed_commands.insert(key);
-                    if let Err(e) = state.save(&ctx.state_path).await {
-                        error!("Cannot persist command replay guard: {e}");
-                        return;
-                    }
-                }
-                if !replies.is_empty() {
-                    let target = if private {
-                        Some(room.clone())
-                    } else {
-                        client.get_room(&ctx.room_id)
-                    };
-                    if let Some(r) = target {
-                        let content = if replies.len() == 1 {
-                            replies.remove(0)
+    let answer_to = answer_relation(&said, &event.event_id);
+
+    let mut replies: Vec<RoomMessageEventContent> = Vec::new();
+    for (index, line) in cmd_lines.into_iter().enumerate() {
+        // Each command of a message runs at most once, also when it comes again after a
+        // crash between two of them.
+        let key = format!("{}:{index}", event.event_id);
+        {
+            let mut state = ctx.state.lock().await;
+            if state.processed_commands.contains(&key) {
+                continue;
+            }
+            state.active_command = Some(key.clone());
+        }
+        match commands::handle(&ctx, &sender, room, line, answer_to.clone()).await {
+            Ok(Some(reply)) => replies.push(reply),
+            Err(e) if e.is::<mxbot_common::admin::NotAdmin>() => replies.push(format::content(
+                "❌ This command requires admin privileges.",
+            )),
+            Ok(None) => {}
+            Err(e) => {
+                // Marked processed only if it already saved a change.
+                ctx.state.lock().await.active_command = None;
+                error!("Command error: {e}");
+                continue;
+            }
+        }
+        let mut state = ctx.state.lock().await;
+        state.active_command = None;
+        state.processed_commands.insert(key);
+        if let Err(e) = state.save(&ctx.state_path).await {
+            error!("Cannot persist command replay guard: {e}");
+            return;
+        }
+    }
+    if !replies.is_empty() {
+        let target = if private {
+            Some(room.clone())
+        } else {
+            client.get_room(&ctx.room_id)
+        };
+        if let Some(r) = target {
+            let content = if replies.len() == 1 {
+                replies.remove(0)
+            } else {
+                let joined = replies
+                    .iter()
+                    .filter_map(|c| {
+                        if let MessageType::Text(t) = &c.msgtype {
+                            Some(t.body.as_str())
                         } else {
-                            let joined = replies
-                                .iter()
-                                .filter_map(|c| {
-                                    if let MessageType::Text(t) = &c.msgtype {
-                                        Some(t.body.as_str())
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n\n");
-                            format::content(&joined)
-                        };
-                        let content =
-                            commands::answer_message(content, (!private).then_some(&answer_to));
-                        if let Err(e) = mxbot_common::send::post(
-                            &r,
-                            &content,
-                            &mxbot_common::send::SendKey::fresh(),
-                        )
-                        .await
-                        {
-                            error!("Failed to answer {sender}: {e}");
+                            None
                         }
-                    }
-                }
-                if !private {
-                    onboarding::welcome_if_new(&ctx, &room, &sender).await;
-                }
-                onboarding::refresh_all_selectors(&ctx, &client).await;
-            }
-        }
-    });
-
-    // ── Reaction handler ──────────────────────────────────────────────────────
-    client.add_event_handler({
-        let ctx = ctx.clone();
-        let bot_user_id = bot_user_id.clone();
-        move |ev: OriginalSyncReactionEvent, room: Room, client: Client| {
-            let ctx = ctx.clone();
-            let bot_user_id = bot_user_id.clone();
-            async move {
-                if ev.sender == bot_user_id {
-                    return;
-                }
-                if room.state() != RoomState::Joined {
-                    return;
-                }
-                if room.room_id() != ctx.room_id
-                    && !private::authorized(&ctx, &room, &ev.sender).await
-                {
-                    return;
-                }
-                let _operation = ctx.operations.lock().await;
-                let ctx = ctx.acting_as(&ev.sender);
-                let sender = ctx.person_account(&ev.sender).await;
-
-                if ctx
-                    .state
-                    .lock()
-                    .await
-                    .redacted_reactions
-                    .contains(ev.event_id.as_str())
-                {
-                    return;
-                }
-                let reacted_to = ev.content.relates_to.event_id.to_string();
-                let emoji_key = ev.content.relates_to.key.clone();
-                let sender_mxid = sender.as_str().to_owned();
-
-                match paper::reaction(&ctx, &room, &sender, &reacted_to, &emoji_key).await {
-                    Ok(true) => {
-                        onboarding::consume_tap(&room, &ev.event_id, &bot_user_id).await;
-                        return;
-                    }
-                    Err(e) => {
-                        error!("Paper confirmation failed: {e}");
-                        return;
-                    }
-                    Ok(false) => {}
-                }
-
-                // A first reaction here is a first visit too.
-                if room.room_id() == ctx.room_id {
-                    onboarding::welcome_if_new(&ctx, &room, &sender).await;
-                }
-
-                // ── Group selector tap ────────────────────────────────────────
-                {
-                    let mut state = ctx.state.lock().await;
-                    if state
-                        .group_selectors
-                        .get(&reacted_to)
-                        .is_some_and(|s| onboarding::in_room(s, room.room_id(), &ctx))
-                    {
-                        let reply = onboarding::tap(
-                            &ctx,
-                            &mut state,
-                            &reacted_to,
-                            ev.event_id.as_str(),
-                            &sender_mxid,
-                            &emoji_key,
-                        );
-                        let saved = match state.save(&ctx.state_path).await {
-                            Ok(()) => true,
-                            Err(e) => {
-                                tracing::error!("Failed to save after a group selector tap: {e}");
-                                false
-                            }
-                        };
-                        let recorded = state.group_selectors.get(&reacted_to).is_some_and(|s| {
-                            s.taps.get(ev.event_id.as_str()).is_some_and(|t| !t.undone)
-                        });
-                        drop(state);
-                        match reply {
-                            Ok(Some(_)) => {
-                                // The answer is edited into the selector itself.
-                                onboarding::refresh_all_selectors(&ctx, &client).await;
-                                if let Some(r) = client.get_room(&ctx.room_id) {
-                                    let (year, week) = state::current_iso_week();
-                                    scheduler::refresh_pinned_plan(&ctx, &r, year, week).await;
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(e) => tracing::error!("Group selector tap failed: {e}"),
-                        }
-                        // Only once the tap is safely saved: take the
-                        // reaction away, so the same number can be tapped
-                        // again. Never an undo, see the redaction handler.
-                        if saved && recorded {
-                            onboarding::consume_tap(&room, &ev.event_id, &bot_user_id).await;
-                        }
-                        return;
-                    }
-                }
-
-                // ── Turn menu tap (in the cleaning room or a private chat) ─────
-                if turn_menu::on_reaction(
-                    &ctx,
-                    &room,
-                    &ev.event_id,
-                    &sender,
-                    &reacted_to,
-                    &emoji_key,
-                    &bot_user_id,
-                )
-                .await
-                {
-                    return;
-                }
-
-                // ── Help board button ─────────────────────────────────────────
-                let on_board = room.room_id() == ctx.room_id
-                    && ctx.state.lock().await.help_boards.contains(&reacted_to);
-                if on_board {
-                    let Some(action) = help_board::action_for(&emoji_key) else {
-                        return;
-                    };
-                    {
-                        // Once per tap, also when delivered again later.
-                        let mut state = ctx.state.lock().await;
-                        if !state.help_taps.insert(ev.event_id.to_string()) {
-                            return;
-                        }
-                        if let Err(e) = state.save(&ctx.state_path).await {
-                            error!("Failed to save a help board tap: {e}");
-                            return;
-                        }
-                    }
-                    let board = ev.content.relates_to.event_id.clone();
-                    help_board::run(&ctx, &client, &room, &board, &ev.sender, &sender, action)
-                        .await;
-                    // Take the button press back, so it can be pressed again.
-                    onboarding::consume_tap(&room, &ev.event_id, &bot_user_id).await;
-                    return;
-                }
-
-                // ── Swapping: 🆘 on the plan, taps on a request or an early swap ──
-                if room.room_id() == ctx.room_id
-                    && trades::on_reaction(
-                        &ctx,
-                        &room,
-                        &ev.event_id,
-                        &sender,
-                        &reacted_to,
-                        &emoji_key,
-                    )
-                    .await
-                {
-                    return;
-                }
-
-                if room.room_id() != ctx.room_id || emoji_key != "✅" {
-                    return;
-                }
-
-                // ── Consolidated weekly plan reaction ─────────────────────────
-                let mut state = ctx.state.lock().await;
-                // ✅ on the plan, or on one of that week's reminders.
-                let Some(plan_week) = state
-                    .weekly_plan_event_ids
-                    .get(&reacted_to)
-                    .copied()
-                    .or_else(|| {
-                        state
-                            .reminder_messages
-                            .get(&reacted_to)
-                            .map(|r| (r.iso_year, r.iso_week))
                     })
-                else {
-                    return;
-                };
-                match reactions::plan_done(
-                    &mut state,
-                    ev.event_id.as_str(),
-                    &sender_mxid,
-                    plan_week,
-                ) {
-                    Ok(reactions::PlanDone::Seen) => {}
-                    Ok(reactions::PlanDone::NothingOpen) => {
-                        drop(state);
-                        // Said to them, as a reply to what they reacted on.
-                        let content = format::message(&format!(
-                            "{sender_mxid} 🤷 You have no open turn this week, nothing to mark."
-                        ))
-                        .reply_to(&ev.content.relates_to.event_id);
-                        if let Some(r) = client.get_room(&ctx.room_id) {
-                            if let Err(e) = mxbot_common::send::post(
-                                &r,
-                                &content,
-                                &mxbot_common::send::SendKey::fresh(),
-                            )
-                            .await
-                            {
-                                error!("Failed to answer {sender_mxid}'s ✅: {e}");
-                            }
-                        }
-                    }
-                    Ok(
-                        outcome @ (reactions::PlanDone::Marked
-                        | reactions::PlanDone::SwappedEarly(_)),
-                    ) => {
-                        if let Err(e) = state.save(&ctx.state_path).await {
-                            tracing::error!("Failed to save after plan reaction: {e}");
-                            return;
-                        }
-                        drop(state);
-                        if let Some(r) = client.get_room(&ctx.room_id) {
-                            if let reactions::PlanDone::SwappedEarly(trade) = outcome {
-                                trades::post_early_swap(
-                                    &ctx,
-                                    &r,
-                                    &sender_mxid,
-                                    trade,
-                                    Some(ev.event_id.to_string()),
-                                )
-                                .await;
-                            }
-                            let (year, week) = plan_week;
-                            scheduler::refresh_pinned_plan(&ctx, &r, year, week).await;
-                        }
-                    }
-                    Err(e) => tracing::error!("Marking plan reaction done failed: {e}"),
-                }
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                format::content(&joined)
+            };
+            let content = commands::answer_message(content, (!private).then_some(&answer_to));
+            if let Err(e) =
+                mxbot_common::send::post(&r, &content, &mxbot_common::send::SendKey::fresh()).await
+            {
+                error!("Failed to answer {sender}: {e}");
             }
         }
-    });
+    }
+    if !private {
+        onboarding::welcome_if_new(&ctx, room, &sender).await;
+    }
+    onboarding::refresh_all_selectors(&ctx, &client).await;
+}
 
-    // ── Redaction handler (undo a ✅, a 🆘 or a group selector tap) ───────────────────────────
-    client.add_event_handler({
-        let ctx = ctx.clone();
-        let bot_user_id = bot_user_id.clone();
-        move |ev: OriginalSyncRoomRedactionEvent, room: Room, client: Client| {
-            let ctx = ctx.clone();
-            let bot_user_id = bot_user_id.clone();
-            async move {
-                // The bot's own redactions only clear consumed selector
-                // taps (`onboarding::consume_tap`), never an undo.
-                if ev.sender == bot_user_id {
-                    return;
+/// A reaction: a paper confirmation, a selector, turn menu or help board button, a swap, or a
+/// ✅ on the plan or a reminder.
+async fn on_reaction(
+    ctx: &BotContext,
+    bot_user_id: &OwnedUserId,
+    event: Event,
+    reaction: Reaction,
+) {
+    // From an admin's direct chat, as from any room: only as `takes` says.
+    if event.console && !takes(ctx, &event, Kind::Reaction).await {
+        return;
+    }
+    let room = &event.room;
+    let client = room.client();
+    let _operation = ctx.operations.lock().await;
+    let ctx = ctx.acting_as(&event.sender);
+    let sender = ctx.person_account(&event.sender).await;
+
+    // Taken back before it came (or consumed by the bot): nothing to do.
+    if ctx
+        .state
+        .lock()
+        .await
+        .redacted_reactions
+        .contains(event.event_id.as_str())
+    {
+        return;
+    }
+    let reacted_to = reaction.target.to_string();
+    let emoji_key = reaction.key.clone();
+    let sender_mxid = sender.as_str().to_owned();
+
+    match paper::reaction(&ctx, room, &sender, &reacted_to, &emoji_key).await {
+        Ok(true) => {
+            onboarding::consume_tap(room, &event.event_id, bot_user_id).await;
+            return;
+        }
+        Err(e) => {
+            error!("Paper confirmation failed: {e}");
+            return;
+        }
+        Ok(false) => {}
+    }
+
+    // A first reaction here is a first visit too.
+    if room.room_id() == ctx.room_id {
+        onboarding::welcome_if_new(&ctx, room, &sender).await;
+    }
+
+    // ── Group selector tap ────────────────────────────────────────
+    {
+        let mut state = ctx.state.lock().await;
+        if state
+            .group_selectors
+            .get(&reacted_to)
+            .is_some_and(|s| onboarding::in_room(s, room.room_id(), &ctx))
+        {
+            let reply = onboarding::tap(
+                &ctx,
+                &mut state,
+                &reacted_to,
+                event.event_id.as_str(),
+                &sender_mxid,
+                &emoji_key,
+            );
+            let saved = match state.save(&ctx.state_path).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::error!("Failed to save after a group selector tap: {e}");
+                    false
                 }
-                if room.state() != RoomState::Joined {
-                    return;
+            };
+            let recorded = state.group_selectors.get(&reacted_to).is_some_and(|s| {
+                s.taps
+                    .get(event.event_id.as_str())
+                    .is_some_and(|t| !t.undone)
+            });
+            drop(state);
+            match reply {
+                Ok(Some(_)) => {
+                    // The answer is edited into the selector itself.
+                    onboarding::refresh_all_selectors(&ctx, &client).await;
+                    if let Some(r) = client.get_room(&ctx.room_id) {
+                        let (year, week) = state::current_iso_week();
+                        scheduler::refresh_pinned_plan(&ctx, &r, year, week).await;
+                    }
                 }
-                if room.room_id() != ctx.room_id
-                    && !private::authorized(&ctx, &room, &ev.sender).await
+                Ok(None) => {}
+                Err(e) => tracing::error!("Group selector tap failed: {e}"),
+            }
+            // Only once the tap is safely saved: take the reaction away, so the same number
+            // can be tapped again. Never an undo, see the redaction handler.
+            if saved && recorded {
+                onboarding::consume_tap(room, &event.event_id, bot_user_id).await;
+            }
+            return;
+        }
+    }
+
+    // ── Turn menu tap (in the cleaning room or a private chat) ─────
+    if turn_menu::on_reaction(
+        &ctx,
+        room,
+        &event.event_id,
+        &sender,
+        &reacted_to,
+        &emoji_key,
+        bot_user_id,
+    )
+    .await
+    {
+        return;
+    }
+
+    // ── Help board button ─────────────────────────────────────────
+    let on_board =
+        room.room_id() == ctx.room_id && ctx.state.lock().await.help_boards.contains(&reacted_to);
+    if on_board {
+        let Some(action) = help_board::action_for(&emoji_key) else {
+            return;
+        };
+        help_board::run(
+            &ctx,
+            &client,
+            room,
+            &reaction.target,
+            &event.sender,
+            &sender,
+            action,
+        )
+        .await;
+        // Take the button press back, so it can be pressed again.
+        onboarding::consume_tap(room, &event.event_id, bot_user_id).await;
+        return;
+    }
+
+    // ── Swapping: 🆘 on the plan, taps on a request or an early swap ──
+    if room.room_id() == ctx.room_id
+        && trades::on_reaction(
+            &ctx,
+            room,
+            &event.event_id,
+            &sender,
+            &reacted_to,
+            &emoji_key,
+        )
+        .await
+    {
+        return;
+    }
+
+    if room.room_id() != ctx.room_id || emoji_key != "✅" {
+        return;
+    }
+
+    // ── Consolidated weekly plan reaction ─────────────────────────
+    let mut state = ctx.state.lock().await;
+    // ✅ on the plan, or on one of that week's reminders.
+    let Some(plan_week) = state
+        .weekly_plan_event_ids
+        .get(&reacted_to)
+        .copied()
+        .or_else(|| {
+            state
+                .reminder_messages
+                .get(&reacted_to)
+                .map(|r| (r.iso_year, r.iso_week))
+        })
+    else {
+        return;
+    };
+    match reactions::plan_done(&mut state, event.event_id.as_str(), &sender_mxid, plan_week) {
+        Ok(reactions::PlanDone::Seen) => {}
+        Ok(reactions::PlanDone::NothingOpen) => {
+            drop(state);
+            // Said to them, as a reply to what they reacted on.
+            let content = format::message(&format!(
+                "{sender_mxid} 🤷 You have no open turn this week, nothing to mark."
+            ))
+            .reply_to(&reaction.target);
+            if let Some(r) = client.get_room(&ctx.room_id) {
+                if let Err(e) =
+                    mxbot_common::send::post(&r, &content, &mxbot_common::send::SendKey::fresh())
+                        .await
                 {
-                    return;
-                }
-                let _operation = ctx.operations.lock().await;
-                let ctx = ctx.acting_as(&ev.sender);
-                let sender = ctx.person_account(&ev.sender).await;
-
-                let redacted_id = match ev.content.redacts.as_ref().or(ev.redacts.as_ref()) {
-                    Some(id) => id.to_string(),
-                    None => return,
-                };
-                let mut state = ctx.state.lock().await;
-                let outcome = reactions::redaction(
-                    &ctx,
-                    &mut state,
-                    room.room_id(),
-                    sender.as_str(),
-                    &redacted_id,
-                );
-                if outcome == reactions::Redaction::Refused {
-                    return;
-                }
-                if let Err(e) = state.save(&ctx.state_path).await {
-                    error!("Failed to save after a redaction: {e}");
-                }
-                drop(state);
-                let refresh = match outcome {
-                    reactions::Redaction::TapUndone => {
-                        onboarding::refresh_all_selectors(&ctx, &client).await;
-                        Some(state::current_iso_week())
-                    }
-                    reactions::Redaction::DoneUndone { year, week } => Some((year, week)),
-                    _ => None,
-                };
-                if let (Some((year, week)), Some(r)) = (refresh, client.get_room(&ctx.room_id)) {
-                    scheduler::refresh_pinned_plan(&ctx, &r, year, week).await;
-                }
-                // A ✅ behind an early swap swaps back; a 🆘 withdraws.
-                if room.room_id() == ctx.room_id {
-                    trades::on_redaction(&ctx, &room, sender.as_str(), &redacted_id).await;
+                    error!("Failed to answer {sender_mxid}'s ✅: {e}");
                 }
             }
         }
-    });
-
-    // ── Member-join handler (welcome new users) ───────────────────────────────
-    client.add_event_handler({
-        let ctx = ctx.clone();
-        let bot_user_id = bot_user_id.clone();
-        move |ev: OriginalSyncRoomMemberEvent, room: Room| {
-            let ctx = ctx.clone();
-            let bot_user_id = bot_user_id.clone();
-            async move {
-                if room.state() != RoomState::Joined {
-                    return;
+        Ok(outcome @ (reactions::PlanDone::Marked | reactions::PlanDone::SwappedEarly(_))) => {
+            if let Err(e) = state.save(&ctx.state_path).await {
+                tracing::error!("Failed to save after plan reaction: {e}");
+                return;
+            }
+            drop(state);
+            if let Some(r) = client.get_room(&ctx.room_id) {
+                if let reactions::PlanDone::SwappedEarly(trade) = outcome {
+                    trades::post_early_swap(
+                        &ctx,
+                        &r,
+                        &sender_mxid,
+                        trade,
+                        Some(event.event_id.to_string()),
+                    )
+                    .await;
                 }
-                if ev.content.membership != MembershipState::Join {
-                    return;
-                }
-                if ev.state_key == bot_user_id {
-                    return;
-                }
-                if ev
-                    .prev_content()
-                    .is_some_and(|prev| prev.membership == MembershipState::Join)
-                {
-                    return; // a profile change, not a join
-                }
-                let _operation = ctx.operations.lock().await;
-                let person = ctx.person_account(&ev.state_key).await;
-                onboarding::welcome_if_new(&ctx, &room, &person).await;
-                // Someone accepting the private chat the bot opened for them.
-                help_board::greet_on_join(&ctx, &room, &ev.state_key).await;
+                let (year, week) = plan_week;
+                scheduler::refresh_pinned_plan(&ctx, &r, year, week).await;
             }
         }
-    });
+        Err(e) => tracing::error!("Marking plan reaction done failed: {e}"),
+    }
+}
+
+/// A redaction: undo a ✅, a 🆘 or a group selector tap. (The bot's own redactions, which
+/// only clear consumed taps, go to no handler.)
+async fn on_redaction(ctx: &BotContext, event: Event, redaction: Redaction) {
+    if event.console && !takes(ctx, &event, Kind::Redaction).await {
+        return;
+    }
+    let room = &event.room;
+    let client = room.client();
+    let _operation = ctx.operations.lock().await;
+    let ctx = ctx.acting_as(&event.sender);
+    let sender = ctx.person_account(&event.sender).await;
+
+    let Some(redacted_id) = redaction.target.as_ref().map(ToString::to_string) else {
+        return;
+    };
+    let mut state = ctx.state.lock().await;
+    let outcome = reactions::redaction(
+        &ctx,
+        &mut state,
+        room.room_id(),
+        sender.as_str(),
+        &redacted_id,
+    );
+    if outcome == reactions::Redaction::Refused {
+        return;
+    }
+    if let Err(e) = state.save(&ctx.state_path).await {
+        error!("Failed to save after a redaction: {e}");
+    }
+    drop(state);
+    let refresh = match outcome {
+        reactions::Redaction::TapUndone => {
+            onboarding::refresh_all_selectors(&ctx, &client).await;
+            Some(state::current_iso_week())
+        }
+        reactions::Redaction::DoneUndone { year, week } => Some((year, week)),
+        _ => None,
+    };
+    if let (Some((year, week)), Some(r)) = (refresh, client.get_room(&ctx.room_id)) {
+        scheduler::refresh_pinned_plan(&ctx, &r, year, week).await;
+    }
+    // A ✅ behind an early swap swaps back; a 🆘 withdraws.
+    if room.room_id() == ctx.room_id {
+        trades::on_redaction(&ctx, room, sender.as_str(), &redacted_id).await;
+    }
+}
+
+/// A join (not a profile change): welcome new users, greet one accepting the private chat the
+/// bot opened for them.
+async fn on_member(ctx: &BotContext, event: Event, member: Member) {
+    if !member.joined() {
+        return;
+    }
+    let _operation = ctx.operations.lock().await;
+    let person = ctx.person_account(&member.user).await;
+    onboarding::welcome_if_new(ctx, &event.room, &person).await;
+    // Someone accepting the private chat the bot opened for them.
+    help_board::greet_on_join(ctx, &event.room, &member.user).await;
 }

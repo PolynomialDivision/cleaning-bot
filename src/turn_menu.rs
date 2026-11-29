@@ -762,13 +762,8 @@ pub async fn on_reaction(
         if menu.user_id != sender.as_str() {
             return true;
         }
-        // Once per tap, also when delivered again later.
-        if !state.trade_taps.insert(reaction_id.to_string()) {
-            return true;
-        }
         let tapped = tap(&state, &mut menu, key, today);
         if tapped == Tapped::Nothing {
-            let _ = state.save(&ctx.state_path).await;
             return true;
         }
         let after = match &tapped {

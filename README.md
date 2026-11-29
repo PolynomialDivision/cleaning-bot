@@ -654,12 +654,17 @@ All of this lives in `src/web.rs` and `src/web/`.
   the transaction for the same device; after a new login or restoring an old
   `state.json`, a duplicate is possible.
 - **Taps (selectors, menus), ✅, 🆘, 🙋, 🔄 and ↩️ reactions** count once per reaction event, also across
-  restarts. A redaction that arrives before its reaction still wins. Taking a
+  restarts (the inbound pipeline's ledger, `store/inbound.sqlite3`: event IDs and states, no
+  content, 30 days). A redaction that arrives before its reaction still wins. Taking a
   ✅ back never undoes a done mark made later by other means (for ✅ given
   before this version, a later mark by the same person can still go with it).
-- Commands, reactions and the scheduler run one at a time, so edits are
-  never based on stale state. A slow PDF render delays other commands for up
-  to a minute.
+- Matrix events come through mxbot-common's inbound pipeline, never in the sync loop, in one
+  queue for the whole bot: commands, reactions, redactions and joins run one at a time, in the
+  order they came, across rooms. They and the scheduler, the directory and the calendars wait
+  for each other, so edits are never based on stale state. A slow PDF render or photo delays
+  other commands for up to a minute. An event a stop cut off is handled at the next start, and
+  one that arrived without its room key when the key comes (up to an hour).
+  `cleaning-bot --healthcheck` answers the container's health check.
 
 There is no transactional outbox: the bot does not promise exactly-once
 delivery of every message.
@@ -676,6 +681,9 @@ All new state fields have defaults, so an existing `state.json` loads as is:
   refresh after the start;
 - selectors without a room belong to the cleaning room;
 - bookkeeping for commands, redactions and welcomes starts empty;
+- the taps carried out before the inbound pipeline (`help_taps`, `trade_taps`) are read into its
+  ledger at each start and no longer written; they stay in `state.json` as they were, for an
+  older version;
 - people gain a directory id and groups a directory group, both unset: with
   `[directory]`, the first good read links everyone it can find by account
   (one `person_directory_linked` per person), and from the second read on,

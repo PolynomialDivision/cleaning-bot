@@ -1263,13 +1263,6 @@ pub async fn on_reaction(
     let Some(what) = what else {
         return false;
     };
-    {
-        // Once per reaction, also when delivered again later.
-        let mut state = ctx.state.lock().await;
-        if !state.trade_taps.insert(reaction_id.to_string()) || !save(ctx, &mut state).await {
-            return true;
-        }
-    }
     let today = crate::state::today();
     match what {
         Tap::Ask(week, on_plan, swap) => {
