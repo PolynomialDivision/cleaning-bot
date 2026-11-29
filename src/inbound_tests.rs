@@ -1,0 +1,660 @@
+//! What reaches the cleaning bot from Matrix and what it does, against the mock homeserver: the
+//! cleaning room, Alice's private chat (encrypted, private as the server says), another room
+//! and an admin's direct chat.
+//!
+//! The bot's sends into the encrypted chat are encrypted, so there they are counted, not read.
+//! What the tests read besides is the bot's state.
+
+use std::{collections::HashSet, sync::Arc, sync::Mutex as StdMutex};
+
+use mxbot_common::{
+    matrix_sdk::ruma::{
+        events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, OwnedEventId,
+        OwnedRoomId, OwnedUserId, RoomId, UserId,
+    },
+    testing::{events, security, sync_timeline, wiremock, Homeserver, Sent, BOT_USER},
+    Bot,
+};
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+
+use crate::{
+    analytics::DomainEvent,
+    config::Config,
+    domain::{AssignmentSource, CleaningGroup, Person},
+    rhythm::Turn,
+    state::{self, ReminderMessage, ReminderNote, State},
+    BotContext,
+};
+
+const HOUSE: &str = "!house:example.org";
+/// Alice's private chat with the bot: encrypted, and the server says it is just the two.
+const CHAT: &str = "!alice-chat:example.org";
+/// A room the bot is in that is neither the cleaning room nor a private chat.
+const OTHER: &str = "!other:example.org";
+const ADMIN_DM: &str = "!admin-dm:example.org";
+const ADMIN: &str = "@admin:example.org";
+const ALICE: &str = "@alice:example.org";
+const BOB: &str = "@bob:example.org";
+const CAROL: &str = "@carol:example.org";
+const DAVE: &str = "@dave:example.org";
+
+/// The plan of this week and one of this week's reminders, as the bot posted them.
+const PLAN: &str = "$plan";
+const REMINDER: &str = "$reminder";
+/// A help board (`!help post`): reactions on it are buttons.
+const BOARD: &str = "$board";
+
+struct Bench {
+    server: Homeserver,
+    bot: Bot,
+    ctx: BotContext,
+    group: CleaningGroup,
+    /// How many of the server's sends the test has looked at.
+    looked: StdMutex<usize>,
+    _dir: tempfile::TempDir,
+}
+
+fn room(id: &str) -> &RoomId {
+    <&RoomId>::try_from(id).unwrap()
+}
+
+fn user(id: &str) -> &UserId {
+    <&UserId>::try_from(id).unwrap()
+}
+
+fn eid(id: &str) -> OwnedEventId {
+    OwnedEventId::try_from(id).unwrap()
+}
+
+/// Sent this many minutes ago (milliseconds since the epoch).
+fn minutes_ago(minutes: u64) -> u64 {
+    u64::from(MilliSecondsSinceUnixEpoch::now().0) - minutes * 60_000
+}
+
+/// An event from its JSON (`origin_server_ts` now unless it says).
+fn raw(mut event: Value) -> Raw<AnySyncTimelineEvent> {
+    if event.get("origin_server_ts").is_none() {
+        event["origin_server_ts"] = json!(minutes_ago(0));
+    }
+    Raw::from_json(serde_json::value::to_raw_value(&event).unwrap())
+}
+
+fn message(id: &str, sender: &str, content: Value) -> Raw<AnySyncTimelineEvent> {
+    raw(json!({"type": "m.room.message", "event_id": id, "sender": sender, "content": content}))
+}
+
+fn text(id: &str, sender: &str, body: &str) -> Raw<AnySyncTimelineEvent> {
+    message(id, sender, json!({"msgtype": "m.text", "body": body}))
+}
+
+fn old_text(id: &str, sender: &str, body: &str, minutes: u64) -> Raw<AnySyncTimelineEvent> {
+    raw(
+        json!({"type": "m.room.message", "event_id": id, "sender": sender,
+               "origin_server_ts": minutes_ago(minutes),
+               "content": {"msgtype": "m.text", "body": body}}),
+    )
+}
+
+fn reaction(id: &str, sender: &str, target: &str, key: &str) -> Raw<AnySyncTimelineEvent> {
+    raw(
+        json!({"type": "m.reaction", "event_id": id, "sender": sender,
+               "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": target,
+                                            "key": key}}}),
+    )
+}
+
+/// A redaction of `target`, named in its content (room version 11) or, `old`, in the event.
+fn redaction(id: &str, sender: &str, target: &str, old: bool) -> Raw<AnySyncTimelineEvent> {
+    if old {
+        raw(
+            json!({"type": "m.room.redaction", "event_id": id, "sender": sender,
+                   "redacts": target, "content": {}}),
+        )
+    } else {
+        raw(
+            json!({"type": "m.room.redaction", "event_id": id, "sender": sender,
+                   "content": {"redacts": target}}),
+        )
+    }
+}
+
+/// `who` joins; `before`, the membership the event replaces (a profile change, if `join`).
+fn joins(id: &str, who: &str, before: Option<&str>) -> Raw<AnySyncTimelineEvent> {
+    let mut event = json!({"type": "m.room.member", "event_id": id, "sender": who,
+                           "state_key": who, "content": {"membership": "join"}});
+    if let Some(before) = before {
+        event["unsigned"] = json!({"prev_content": {"membership": before}});
+    }
+    raw(event)
+}
+
+fn image(id: &str, sender: &str) -> Raw<AnySyncTimelineEvent> {
+    message(
+        id,
+        sender,
+        json!({"msgtype": "m.image", "body": "plan.jpg", "url": "mxc://example.org/sheet",
+               "info": {"mimetype": "image/jpeg", "size": 1000}}),
+    )
+}
+
+/// One send, as `<room> <type> <first line>` (`<room>` without `!` and server).
+fn describe(sent: &Sent) -> String {
+    let room = sent.room.as_str();
+    let room = room[1..].split(':').next().unwrap_or(room);
+    match sent.event_type.as_str() {
+        "m.room.message" => format!("{room} say {}", sent.first_line()),
+        "m.reaction" => format!("{room} react {}", sent.key().unwrap_or_default()),
+        "m.room.redaction" => format!("{room} redact {}", sent.redacts().unwrap_or_default()),
+        other => format!("{room} {other}"),
+    }
+}
+
+/// The server's `/state` of `chat`: exactly the bot and `resident`, joined, encrypted.
+async fn private_chat(server: &Homeserver, chat: &str, resident: &str) {
+    let member = |who: &str| {
+        json!({"type": "m.room.member", "state_key": who, "sender": who,
+               "content": {"membership": "join"}, "event_id": format!("$m-{who}"),
+               "origin_server_ts": 0})
+    };
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/_matrix/client/v3/rooms/{chat}/state"
+        )))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+            member(BOT_USER),
+            member(resident),
+            {"type": "m.room.encryption", "state_key": "", "sender": BOT_USER,
+             "content": {"algorithm": "m.megolm.v1.aes-sha2"}, "event_id": "$enc",
+             "origin_server_ts": 0},
+        ])))
+        .mount(server.server().server())
+        .await;
+}
+
+/// The server says `who` is joined to the cleaning room.
+async fn in_the_house(server: &Homeserver, who: &str) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/_matrix/client/v3/rooms/{HOUSE}/state/m.room.member/{who}"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({"membership": "join"})),
+        )
+        .mount(server.server().server())
+        .await;
+}
+
+/// A weekly group "Floor" of Alice and Bob: this week Alice's turn, next week Bob's. The plan
+/// and a reminder of this week are known; everyone has had their welcome.
+fn plan() -> (State, CleaningGroup) {
+    let people = [ALICE, BOB].map(Person::new_matrix);
+    let mut group = CleaningGroup::new("Floor");
+    group.member_ids = people.iter().map(|p| p.id.clone()).collect();
+    let mut st = State::default();
+    st.created_at = Some(chrono::Utc::now());
+    st.persons = people.to_vec();
+    st.cleaning_groups.push(group.clone());
+    let (year, week) = state::current_iso_week();
+    let next = state::add_weeks(year, week, 1);
+    for ((year, week), who) in [((year, week), 0), (next, 1)] {
+        st.apply_event(DomainEvent::SlotAssigned {
+            group_id: group.id.clone(),
+            slot_index: 0,
+            iso_year: year,
+            iso_week: week,
+            shift: 0,
+            person_id: Some(people[who].id.clone()),
+            source: AssignmentSource::RoundRobin,
+            actor_id: None,
+            previous_person_id: None,
+        })
+        .unwrap();
+    }
+    st.weekly_plan_event_ids.insert(PLAN.into(), (year, week));
+    st.reminder_messages.insert(
+        REMINDER.into(),
+        ReminderMessage {
+            iso_year: year,
+            iso_week: week,
+            note: ReminderNote::StartsToday,
+            turns: vec![(group.id.clone(), 0)],
+            rendered: String::new(),
+            sent_on: None,
+        },
+    );
+    st.greeted_users = [ALICE, BOB, ADMIN].map(str::to_owned).into();
+    // a help board, and the taps the bot's registers know as carried out
+    st.help_boards.insert(BOARD.into());
+    st.help_taps.insert("$board-before".into());
+    st.trade_taps.insert("$sos-before".into());
+    (st, group)
+}
+
+const CONFIG: &str = r#"
+[matrix]
+homeserver = "https://matrix.example.org"
+user_id = "@bot:example.org"
+access_token = "test"
+device_id = "TEST"
+
+[security]
+admin_users = ["@admin:example.org"]
+
+[schedule]
+room_id = "!house:example.org"
+interval_weeks = 1
+materialize_weeks = 4
+"#;
+
+/// The bot in the cleaning room, Alice's private chat, another room and the admin's direct
+/// chat, receiving as `main` does. Alice and the bot are in the cleaning room as the server
+/// says; Bob is not asked about anywhere.
+async fn cleaning_bot() -> Bench {
+    let server = Homeserver::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let bot = server
+        .start_bot(
+            dir.path(),
+            &security(
+                "admin_users = [\"@admin:example.org\"]\nallowed_rooms = \"all\"\n[admin_dm]\nrequire_encryption = false",
+            ),
+        )
+        .await
+        .unwrap();
+    for joined in [HOUSE, CHAT, OTHER] {
+        server.join(&bot, room(joined)).await;
+    }
+    sync_timeline(
+        server.server(),
+        &bot.client,
+        room(CHAT),
+        vec![events(room(CHAT), user(BOT_USER))
+            .room_encryption()
+            .event_id(eid("$encryption"))
+            .into_raw_sync()],
+    )
+    .await;
+    server.admin_dm(&bot, room(ADMIN_DM), user(ADMIN)).await;
+    server.accept_sends().await;
+    private_chat(&server, CHAT, ALICE).await;
+    in_the_house(&server, ALICE).await;
+    in_the_house(&server, BOT_USER).await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(r"/state/m\.room\.member/"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(404)
+                .set_body_json(json!({"errcode": "M_NOT_FOUND", "error": "no member"})),
+        )
+        .with_priority(6)
+        .mount(server.server().server())
+        .await;
+    // The cleaning room's members, as the paper's check asks for them.
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/_matrix/client/v3/rooms/{HOUSE}/state"
+        )))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+            {"type": "m.room.member", "state_key": ALICE, "sender": ALICE,
+             "content": {"membership": "join"}, "event_id": "$m-alice", "origin_server_ts": 0},
+        ])))
+        .mount(server.server().server())
+        .await;
+
+    let config: Config = toml::from_str(CONFIG).unwrap();
+    let (st, group) = plan();
+    let state_path = dir.path().join("state.json");
+    let ctx = BotContext {
+        operations: Arc::new(Mutex::new(())),
+        state: Arc::new(Mutex::new(st)),
+        state_path,
+        config: Arc::new(config),
+        admin_users: HashSet::from([OwnedUserId::try_from(ADMIN).unwrap()]).into(),
+        room_id: OwnedRoomId::try_from(HOUSE).unwrap(),
+        directory: Default::default(),
+        logins: Default::default(),
+        acting: None,
+    };
+    crate::install_handlers(&bot, &ctx);
+    Bench {
+        server,
+        bot,
+        ctx,
+        group,
+        looked: StdMutex::new(0),
+        _dir: dir,
+    }
+}
+
+impl Bench {
+    /// `events` in `room`, one sync, handled.
+    async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
+        sync_timeline(
+            self.server.server(),
+            &self.bot.client,
+            room(room_id),
+            events,
+        )
+        .await;
+        self.server.settle().await;
+    }
+
+    /// What the bot sent since the last look.
+    async fn sent(&self) -> Vec<Sent> {
+        let all = self.server.sent().await;
+        let mut looked = self.looked.lock().unwrap();
+        let new = all[*looked..].to_vec();
+        *looked = all.len();
+        new
+    }
+
+    /// [`Self::sent`], one line each.
+    async fn sends(&self) -> Vec<String> {
+        self.sent().await.iter().map(describe).collect()
+    }
+
+    async fn state(&self) -> State {
+        self.ctx.state.lock().await.clone()
+    }
+
+    /// Whether this week's turn of the group is done.
+    async fn done(&self) -> bool {
+        let (year, week) = state::current_iso_week();
+        self.state()
+            .await
+            .is_turn_slot_done(&self.group, 0, Turn::new(year, week, 0))
+    }
+
+    /// Who has this week's turn of the group.
+    async fn holder(&self) -> String {
+        let (year, week) = state::current_iso_week();
+        let st = self.state().await;
+        st.slot_assignee(&self.group, 0, Turn::new(year, week, 0))
+            .and_then(|p| p.matrix_id.clone())
+            .unwrap_or_default()
+    }
+
+    /// How often the bot asked the server for a picture.
+    async fn downloads(&self) -> usize {
+        self.server.requests_to("/download/").await.len()
+    }
+}
+
+fn count(sent: &[String], prefix: &str) -> usize {
+    sent.iter().filter(|s| s.starts_with(prefix)).count()
+}
+
+#[tokio::test]
+async fn which_commands_are_run_where_and_how_often() {
+    let b = cleaning_bot().await;
+    let help = crate::commands::help_text();
+    // the plain body: without the markdown
+    let help_first = help.lines().next().unwrap().replace("**", "");
+
+    // a command in the cleaning room: answered there, as a reply
+    b.deliver(HOUSE, vec![text("$help", ALICE, "!help")]).await;
+    let sent = b.sent().await;
+    assert_eq!(
+        sent.len(),
+        1,
+        "{:?}",
+        sent.iter().map(describe).collect::<Vec<_>>()
+    );
+    assert_eq!(describe(&sent[0]), format!("house say {help_first}"));
+    assert_eq!(sent[0].in_reply_to(), Some("$help"));
+
+    // the same message again: nothing
+    b.deliver(HOUSE, vec![text("$help", ALICE, "!help")]).await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    // two `!` lines in one message: one answer with both
+    b.deliver(HOUSE, vec![text("$two", ALICE, "Hello!\n!help\n  !groups")])
+        .await;
+    let sent = b.sent().await;
+    assert_eq!(
+        sent.len(),
+        1,
+        "{:?}",
+        sent.iter().map(describe).collect::<Vec<_>>()
+    );
+    let body = sent[0].body();
+    assert!(body.starts_with(&help_first), "{body}");
+    assert!(body.contains("\n\n"), "{body}");
+    assert!(body.len() > help.len(), "{body}");
+    {
+        let st = b.state().await;
+        assert!(st.processed_commands.contains("$two:0"));
+        assert!(st.processed_commands.contains("$two:1"));
+        assert!(!st.processed_commands.contains("$two:2"));
+    }
+
+    // in a thread: answered in the thread
+    b.deliver(
+        HOUSE,
+        vec![message(
+            "$in-thread",
+            ALICE,
+            json!({"msgtype": "m.text", "body": "!help",
+                   "m.relates_to": {"rel_type": "m.thread", "event_id": "$root"}}),
+        )],
+    )
+    .await;
+    let sent = b.sent().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].rel_type(), Some("m.thread"));
+    assert_eq!(sent[0].relates_to(), Some("$root"));
+
+    // two days old: answered (the bot has no age limit)
+    b.deliver(HOUSE, vec![old_text("$old", ALICE, "!help", 2 * 24 * 60)])
+        .await;
+    assert_eq!(b.sends().await, [format!("house say {help_first}")]);
+
+    // nothing for: its own command, an edit to a command, a notice, text without a command,
+    // a command in another room
+    b.deliver(
+        HOUSE,
+        vec![
+            text("$own", BOT_USER, "!help"),
+            message(
+                "$edit",
+                ALICE,
+                json!({"msgtype": "m.text", "body": "* !groups",
+                       "m.new_content": {"msgtype": "m.text", "body": "!groups"},
+                       "m.relates_to": {"rel_type": "m.replace", "event_id": "$help"}}),
+            ),
+            message(
+                "$notice",
+                ALICE,
+                json!({"msgtype": "m.notice", "body": "!help"}),
+            ),
+            text("$chat", ALICE, "Who has the kitchen this week?"),
+        ],
+    )
+    .await;
+    b.deliver(OTHER, vec![text("$elsewhere", ALICE, "!help")])
+        .await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    // Alice's private chat: answered there (sent encrypted); in the clear into the encrypted
+    // chat counts. Bob there: nothing.
+    b.deliver(CHAT, vec![text("$private", ALICE, "!help")])
+        .await;
+    assert_eq!(b.sends().await, ["alice-chat m.room.encrypted"]);
+    b.deliver(CHAT, vec![text("$not-bobs", BOB, "!help")]).await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    // the admin's direct chat: the console answers its own, the bot the rest; Bob there gets
+    // nothing
+    b.deliver(ADMIN_DM, vec![text("$console", ADMIN, "!admin status")])
+        .await;
+    let sent = b.sends().await;
+    assert_eq!(count(&sent, "admin-dm say "), 1, "{sent:?}");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    b.deliver(ADMIN_DM, vec![text("$admin-help", ADMIN, "!help")])
+        .await;
+    assert_eq!(b.sends().await, [format!("admin-dm say {help_first}")]);
+    b.deliver(ADMIN_DM, vec![text("$bob-there", BOB, "!help")])
+        .await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_tick_on_a_reminder_counts_and_taking_it_back_undoes_it() {
+    let b = cleaning_bot().await;
+
+    // Bob has no turn this week: told so, under the reminder
+    b.deliver(HOUSE, vec![reaction("$bob-tick", BOB, REMINDER, "✅")])
+        .await;
+    let sent = b.sent().await;
+    assert_eq!(
+        sent.len(),
+        1,
+        "{:?}",
+        sent.iter().map(describe).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        sent[0].body(),
+        "bob 🤷 You have no open turn this week, nothing to mark." // the mention by name
+    );
+    assert_eq!(sent[0].in_reply_to(), Some(REMINDER));
+
+    // Alice's ✅, taken back by a redaction naming it in its content
+    b.deliver(HOUSE, vec![reaction("$tick-1", ALICE, REMINDER, "✅")])
+        .await;
+    assert!(b.done().await);
+    b.deliver(HOUSE, vec![redaction("$undo-1", ALICE, "$tick-1", false)])
+        .await;
+    assert!(!b.done().await);
+
+    // … and by one naming it in the event (older room versions)
+    b.deliver(HOUSE, vec![reaction("$tick-2", ALICE, PLAN, "✅")])
+        .await;
+    assert!(b.done().await);
+    b.deliver(HOUSE, vec![redaction("$undo-2", ALICE, "$tick-2", true)])
+        .await;
+    assert!(!b.done().await);
+
+    // the bot's own redaction of a ✅ is no undo
+    b.deliver(HOUSE, vec![reaction("$tick-3", ALICE, REMINDER, "✅")])
+        .await;
+    assert!(b.done().await);
+    b.sent().await;
+    b.deliver(HOUSE, vec![redaction("$bots", BOT_USER, "$tick-3", false)])
+        .await;
+    assert!(b.done().await);
+
+    // the same ✅ again, a ✅ taken back already, and the ✅ of a reaction in another room:
+    // nothing
+    b.deliver(
+        HOUSE,
+        vec![
+            reaction("$tick-3", ALICE, REMINDER, "✅"),
+            reaction("$tick-1", ALICE, REMINDER, "✅"),
+        ],
+    )
+    .await;
+    b.deliver(OTHER, vec![reaction("$bob-elsewhere", BOB, REMINDER, "✅")])
+        .await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+    assert!(b.done().await);
+    assert_eq!(b.state().await.reaction_dones.len(), 1);
+}
+
+#[tokio::test]
+async fn a_turn_is_handed_over_by_reactions() {
+    let b = cleaning_bot().await;
+    assert_eq!(b.holder().await, ALICE);
+
+    // Alice's 🆘 on the reminder: a request
+    b.deliver(HOUSE, vec![reaction("$sos", ALICE, REMINDER, "🆘")])
+        .await;
+    let requests: Vec<String> = b.state().await.help_requests.keys().cloned().collect();
+    assert_eq!(requests.len(), 1);
+    let request = requests[0].clone();
+    b.sent().await;
+
+    // the same 🆘 again: nothing (no "you already asked")
+    b.deliver(HOUSE, vec![reaction("$sos", ALICE, REMINDER, "🆘")])
+        .await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+    assert_eq!(b.state().await.help_requests.len(), 1);
+
+    // Bob's 🙋 on it: the question whether he takes it over
+    b.deliver(HOUSE, vec![reaction("$take", BOB, &request, "🙋")])
+        .await;
+    let cards: Vec<String> = b.state().await.confirm_cards.keys().cloned().collect();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(b.holder().await, ALICE);
+
+    // in another room his ✅ on it does nothing; in the cleaning room it goes through
+    b.deliver(
+        OTHER,
+        vec![reaction("$yes-elsewhere", BOB, &cards[0], "✅")],
+    )
+    .await;
+    assert_eq!(b.holder().await, ALICE);
+    b.deliver(HOUSE, vec![reaction("$yes", BOB, &cards[0], "✅")])
+        .await;
+    assert_eq!(b.holder().await, BOB);
+}
+
+#[tokio::test]
+async fn pictures_for_the_paper_and_joins() {
+    let b = cleaning_bot().await;
+
+    // a picture in the cleaning room is fetched for the paper; elsewhere not
+    b.deliver(HOUSE, vec![image("$photo", ALICE)]).await;
+    assert_eq!(b.downloads().await, 1);
+    b.deliver(OTHER, vec![image("$photo-elsewhere", ALICE)])
+        .await;
+    assert_eq!(b.downloads().await, 1);
+    b.sent().await;
+
+    // a join: welcomed with a group selector; a profile change (joined before): nothing
+    let selectors_of = |st: &State, who: &str| {
+        st.group_selectors
+            .values()
+            .filter(|s| s.user_id == who)
+            .count()
+    };
+    b.deliver(HOUSE, vec![joins("$carol", CAROL, None)]).await;
+    let sent = b.sends().await;
+    assert!(count(&sent, "house say ") >= 1, "{sent:?}");
+    assert_eq!(selectors_of(&b.state().await, CAROL), 1);
+    b.deliver(HOUSE, vec![joins("$dave", DAVE, Some("join"))])
+        .await;
+    assert_eq!(selectors_of(&b.state().await, DAVE), 0);
+    assert_eq!(b.sends().await, Vec::<String>::new());
+    // a join in another room: nothing
+    b.deliver(OTHER, vec![joins("$dave-elsewhere", DAVE, None)])
+        .await;
+    assert_eq!(selectors_of(&b.state().await, DAVE), 0);
+    assert_eq!(b.sends().await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_tap_the_bots_registers_know_is_not_carried_out_again() {
+    let b = cleaning_bot().await;
+
+    // a 🆘 and a help board tap carried out before: nothing
+    b.deliver(
+        HOUSE,
+        vec![
+            reaction("$sos-before", ALICE, REMINDER, "🆘"),
+            reaction("$board-before", ALICE, BOARD, "📅"),
+        ],
+    )
+    .await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+    assert!(b.state().await.help_requests.is_empty());
+
+    // a new tap on the board: carried out
+    b.deliver(HOUSE, vec![reaction("$board-new", ALICE, BOARD, "📅")])
+        .await;
+    let sent = b.sends().await;
+    assert_eq!(
+        sent.first().map(String::as_str),
+        Some("house say 📅 Your next turns · alice"),
+        "{sent:?}"
+    );
+}

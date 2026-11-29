@@ -28,6 +28,8 @@ toml          = "0.8"
 tracing       = "0.1"
 
 [dev-dependencies]
+# The mock homeserver (mxbot_common::testing) for the tests of what reaches the bot.
+mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["calendar", "directory", "web", "testing"] }
 # A fake homeserver for the Matrix profile lookups (src/names.rs).
 wiremock = "0.6"
 # Requests against the website's router (src/web/tests.rs).

@@ -447,7 +447,7 @@ pub(crate) fn private_command_allowed(cmd: &str, args: &[&str]) -> bool {
     }
 }
 
-fn help_text() -> String {
+pub(crate) fn help_text() -> String {
     "🧹 **Cleaning bot**\n\n\
 📅 !next · your turns: swap or give one away\n\
 🙋 !take · take over a turn\n\

@@ -40,6 +40,8 @@ mod format;
 mod help_board;
 mod house;
 mod ical;
+#[cfg(test)]
+mod inbound_tests;
 mod lang;
 mod names;
 mod notices;
@@ -266,7 +268,6 @@ async fn main() -> Result<()> {
         .start(&config.matrix, &config.security)
         .await?;
     let client = bot.client.clone();
-    let bot_user_id = bot.user_id.clone();
 
     let ctx = BotContext {
         operations: Arc::new(Mutex::new(())),
@@ -303,6 +304,60 @@ async fn main() -> Result<()> {
         }
     }
 
+    install_handlers(&bot, &ctx);
+
+    // ── Initial sync ──────────────────────────────────────────────────────────
+    bot.initial_sync().await;
+    info!("Initial sync complete");
+    synced.store(true, std::sync::atomic::Ordering::Release);
+
+    // Show real Matrix display names in !status/!groups right away instead
+    // of Matrix usernames until each person sends their first command:
+    // also for people the bot shares no room with (their global profile).
+    // Bounded in time; saved when a name changed.
+    names::refresh(&ctx, &client, client.get_room(&ctx.room_id).as_ref()).await;
+
+    // Self-heal the current week's plan message against persisted state
+    // before the scheduler loop (or any further event handling) starts, so
+    // this can never race a concurrent refresh/announce/tick for the same
+    // week. A failure here is logged but never prevents startup.
+    scheduler::reconcile_on_startup(&ctx, &client).await;
+    // Of the bot's messages, only the newest plan stays pinned.
+    if let Some(room) = client.get_room(&ctx.room_id) {
+        scheduler::tidy_pins_on_startup(&ctx, &room).await;
+    }
+    // Group selectors catch up with anything that changed while down.
+    onboarding::refresh_all_selectors(&ctx, &client).await;
+
+    // Every resident's turns in a calendar of their own in the cloud (`[nextcloud]`).
+    // Without it, nobody is told their turns are there any more.
+    let nextcloud = config
+        .nextcloud
+        .clone()
+        .and_then(|cfg| calendars::connect(&ctx, &cfg).map(|nc| (cfg, nc)));
+    if let Some((cfg, nc)) = nextcloud {
+        // A look every 30 s; a complete comparison (every request up to 30 s) can take minutes.
+        supervise_ticking("calendar sync", Duration::from_secs(30 * 60), |alive| {
+            calendars::run(ctx.clone(), client.clone(), cfg, nc, alive)
+        });
+    } else {
+        calendars::not_managed(&ctx, &client).await;
+    }
+
+    // A round every 30 minutes; two hours without one and the bot counts as stuck.
+    supervise_ticking(
+        "cleaning scheduler",
+        Duration::from_secs(2 * 60 * 60),
+        |alive| scheduler::run(ctx, client.clone(), alive),
+    );
+
+    bot.run().await
+}
+
+/// The bot's Matrix event handlers: commands, reactions, redactions and joins.
+fn install_handlers(bot: &Bot, ctx: &BotContext) {
+    let client = bot.client.clone();
+    let bot_user_id = bot.user_id.clone();
     // ── Message / command handler ─────────────────────────────────────────────
     client.add_event_handler({
         let ctx = ctx.clone();
@@ -769,51 +824,4 @@ async fn main() -> Result<()> {
             }
         }
     });
-
-    // ── Initial sync ──────────────────────────────────────────────────────────
-    bot.initial_sync().await;
-    info!("Initial sync complete");
-    synced.store(true, std::sync::atomic::Ordering::Release);
-
-    // Show real Matrix display names in !status/!groups right away instead
-    // of Matrix usernames until each person sends their first command:
-    // also for people the bot shares no room with (their global profile).
-    // Bounded in time; saved when a name changed.
-    names::refresh(&ctx, &client, client.get_room(&ctx.room_id).as_ref()).await;
-
-    // Self-heal the current week's plan message against persisted state
-    // before the scheduler loop (or any further event handling) starts, so
-    // this can never race a concurrent refresh/announce/tick for the same
-    // week. A failure here is logged but never prevents startup.
-    scheduler::reconcile_on_startup(&ctx, &client).await;
-    // Of the bot's messages, only the newest plan stays pinned.
-    if let Some(room) = client.get_room(&ctx.room_id) {
-        scheduler::tidy_pins_on_startup(&ctx, &room).await;
-    }
-    // Group selectors catch up with anything that changed while down.
-    onboarding::refresh_all_selectors(&ctx, &client).await;
-
-    // Every resident's turns in a calendar of their own in the cloud (`[nextcloud]`).
-    // Without it, nobody is told their turns are there any more.
-    let nextcloud = config
-        .nextcloud
-        .clone()
-        .and_then(|cfg| calendars::connect(&ctx, &cfg).map(|nc| (cfg, nc)));
-    if let Some((cfg, nc)) = nextcloud {
-        // A look every 30 s; a complete comparison (every request up to 30 s) can take minutes.
-        supervise_ticking("calendar sync", Duration::from_secs(30 * 60), |alive| {
-            calendars::run(ctx.clone(), client.clone(), cfg, nc, alive)
-        });
-    } else {
-        calendars::not_managed(&ctx, &client).await;
-    }
-
-    // A round every 30 minutes; two hours without one and the bot counts as stuck.
-    supervise_ticking(
-        "cleaning scheduler",
-        Duration::from_secs(2 * 60 * 60),
-        |alive| scheduler::run(ctx, client.clone(), alive),
-    );
-
-    bot.run().await
 }
