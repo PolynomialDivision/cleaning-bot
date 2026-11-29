@@ -1305,3 +1305,40 @@ async fn a_board_tap_is_taken_away_where_the_bot_may_redact() {
     b.hand_over(HOUSE, "$plan-2", ALICE, BOARD, "📋").await;
     assert_eq!(b.transactions().await, before);
 }
+
+#[tokio::test]
+async fn consume_tap_takes_a_tap_away_only_with_the_power_to_redact() {
+    let b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+    let house = b.bot.client.get_room(room(HOUSE)).unwrap();
+    let bot = OwnedUserId::try_from(BOT_USER).unwrap();
+    let power = |id: &str, bot_level: i64| {
+        raw(
+            json!({"type": "m.room.power_levels", "state_key": "", "sender": ADMIN,
+                   "event_id": id,
+                   "content": {"users": {ADMIN: 100, BOT_USER: bot_level}, "redact": 50}}),
+        )
+    };
+    let create = raw(
+        json!({"type": "m.room.create", "state_key": "", "sender": ADMIN, "event_id": "$create",
+               "content": {"creator": ADMIN, "room_version": "10"}}),
+    );
+
+    // power levels known, but the bot below `redact`: the tap stays
+    b.deliver(HOUSE, vec![create, power("$low", 0)]).await;
+    crate::onboarding::consume_tap(&house, &eid("$tap"), &bot).await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    // the bot at `redact`: taken away, once
+    b.deliver(HOUSE, vec![power("$high", 50)]).await;
+    crate::onboarding::consume_tap(&house, &eid("$tap"), &bot).await;
+    assert_eq!(b.sends().await, ["house redact $tap"]);
+
+    // asked again for the same tap (handed over again): the same transaction
+    let before = b.transactions().await;
+    crate::onboarding::consume_tap(&house, &eid("$tap"), &bot).await;
+    assert_eq!(b.transactions().await, before);
+    // another tap: a transaction of its own
+    crate::onboarding::consume_tap(&house, &eid("$other"), &bot).await;
+    assert_eq!(b.transactions().await.len(), before.len() + 1);
+}
