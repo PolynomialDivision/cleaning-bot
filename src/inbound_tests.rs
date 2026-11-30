@@ -2176,3 +2176,393 @@ async fn two_announcements_while_the_homeserver_is_away_post_one_plan() {
         ["✅", "🆘", "🔄", "🙋"].map(|key| format!("{plan} {key}"))
     );
 }
+
+// ── Live messages: requests, questions, early swaps, a photo's answer ─────────────────
+//
+// The swap messages (a 🆘 request, the question "take it over?", the note of an early swap) and
+// the answer to a photo of a sheet: posted with their buttons, edited in place when what they
+// show changes, notifying whom they did; after a restart the same, also from `state.json` as the
+// image before left it (no new post, no buttons again).
+
+/// The edits among `sent` of `target`: their new body's first line, the `m.mentions` outside and
+/// those of the new content.
+fn edits_to(sent: &[Sent], target: &str) -> Vec<(String, Value, Value)> {
+    sent.iter()
+        .filter(|s| s.rel_type() == Some("m.replace") && s.relates_to() == Some(target))
+        .map(|s| {
+            let new = &s.content["m.new_content"];
+            (
+                new["body"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
+                s.content["m.mentions"].clone(),
+                new["m.mentions"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// The messages among `sent` that are no edits or reactions.
+fn posts_of(sent: &[Sent]) -> Vec<&Sent> {
+    sent.iter()
+        .filter(|s| s.event_type == "m.room.message" && s.rel_type() != Some("m.replace"))
+        .collect()
+}
+
+/// Whether anything among `sent` is a reaction on `target`.
+fn reacts_on(sent: &[Sent], target: &str) -> bool {
+    sent.iter()
+        .any(|s| s.event_type == "m.reaction" && s.relates_to() == Some(target))
+}
+
+fn mentions(users: &[&str]) -> Value {
+    json!({ "user_ids": users })
+}
+
+/// Bob's 🆘 on the plan: a request for his turn next week, with its three buttons; Alice's 🙋 a
+/// question to her (a reply, its ✅); her ✅ edits both (the request notifies only who it did not
+/// before); her ↩️ edits the request back. A restart between any two of them changes nothing.
+#[tokio::test]
+async fn a_request_and_its_question_are_posted_with_their_buttons_and_edited_in_place() {
+    let mut b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+    b.sends().await;
+
+    b.deliver(HOUSE, vec![reaction("$sos", BOB, PLAN, "🆘")])
+        .await;
+    let sent = b.sent().await;
+    let request = {
+        let st = b.state().await;
+        let ids: Vec<&String> = st.help_requests.keys().collect();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        ids[0].clone()
+    };
+    let posts = posts_of(&sent);
+    assert_eq!(posts.len(), 1, "{sent:?}");
+    assert!(posts[0].first_line().starts_with("🆘 Who takes over? bob"));
+    assert_eq!(posts[0].content["m.mentions"], mentions(&[ALICE]));
+    assert_eq!(
+        buttons_of(&sent),
+        ["🙋", "🔄", "↩️"].map(|key| format!("{request} {key}"))
+    );
+    let st = b.state().await;
+    assert_eq!(st.help_requests[&request].mentioned, [ALICE]);
+    assert!(st.help_requests[&request]
+        .rendered
+        .starts_with("🆘 **Who takes over?**"));
+
+    b.restart().await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    b.deliver(HOUSE, vec![reaction("$take", ALICE, &request, "🙋")])
+        .await;
+    let sent = b.sent().await;
+    let card: String = b.state().await.confirm_cards.keys().next().unwrap().clone();
+    let posts = posts_of(&sent);
+    assert_eq!(posts.len(), 1, "{sent:?}");
+    assert_eq!(posts[0].in_reply_to(), Some(request.as_str()));
+    assert!(posts[0].first_line().starts_with("🙋 alice, take over"));
+    assert_eq!(posts[0].content["m.mentions"], json!({}));
+    assert_eq!(buttons_of(&sent), [format!("{card} ✅")]);
+    assert!(edits_to(&sent, &request).is_empty());
+
+    b.restart().await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    // her ✅: the request says it is sorted (notifying Bob, who it did not before), the question
+    // says done (nobody); no buttons again, nothing posted
+    b.deliver(HOUSE, vec![reaction("$yes", ALICE, &card, "✅")])
+        .await;
+    let sent = b.sent().await;
+    let edits = edits_to(&sent, &request);
+    assert_eq!(edits.len(), 1, "{sent:?}");
+    assert!(
+        edits[0].0.starts_with("✅ Sorted! alice does Floor ·"),
+        "{edits:?}"
+    );
+    assert!(edits[0].0.ends_with("for bob. Thanks! 💛"), "{edits:?}");
+    assert_eq!(
+        (edits[0].1.clone(), edits[0].2.clone()),
+        (mentions(&[BOB]), mentions(&[BOB]))
+    );
+    assert_eq!(
+        edits_to(&sent, &card),
+        [(
+            "✅ Done. Thanks, alice! 💛".to_owned(),
+            json!({}),
+            json!({})
+        )]
+    );
+    assert!(!reacts_on(&sent, &request) && !reacts_on(&sent, &card));
+    assert!(posts_of(&sent).is_empty(), "{sent:?}");
+    let st = b.state().await;
+    assert!(st.help_requests[&request]
+        .rendered
+        .starts_with("✅ **Sorted!**"));
+    assert_eq!(st.help_requests[&request].mentioned, [ALICE]);
+    assert_eq!(
+        st.confirm_cards[&card].rendered,
+        "✅ Done. Thanks, [alice](https://matrix.to/#/@alice:example.org)! 💛"
+    );
+
+    b.restart().await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    // her ↩️: the turn is Bob's again, his request open; the edit notifies nobody new (Alice
+    // was mentioned when the request was posted), a reply tells Bob
+    b.deliver(HOUSE, vec![reaction("$back", ALICE, &request, "↩️")])
+        .await;
+    let sent = b.sent().await;
+    let edits = edits_to(&sent, &request);
+    assert_eq!(edits.len(), 1, "{sent:?}");
+    assert!(
+        edits[0].0.starts_with("🆘 Who takes over? bob"),
+        "{edits:?}"
+    );
+    assert_eq!(
+        (edits[0].1.clone(), edits[0].2.clone()),
+        (json!({}), mentions(&[ALICE]))
+    );
+    let posts = posts_of(&sent);
+    assert_eq!(posts.len(), 1, "{sent:?}");
+    assert!(posts[0]
+        .first_line()
+        .starts_with("bob ↩️ alice can't after all"));
+    assert!(!reacts_on(&sent, &request));
+    assert_eq!(
+        b.state().await.help_requests[&request].status,
+        state::HelpStatus::Open
+    );
+
+    // the same again: nothing
+    b.restart().await;
+    crate::trades::update_request(&b.ctx, &b.house(), &request).await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+}
+
+/// Bob's request as the image before left it in `state.json` (under `$request`, its text and
+/// mentions kept, its buttons on the server): after the update it is edited in place, its
+/// buttons are not set again, nothing is posted anew.
+#[tokio::test]
+async fn a_request_the_image_before_left_is_edited_in_place_without_its_buttons_again() {
+    let mut b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+    b.deliver(HOUSE, vec![reaction("$sos", BOB, PLAN, "🆘")])
+        .await;
+    {
+        let mut st = b.ctx.state.lock().await;
+        let id = st.help_requests.keys().next().unwrap().clone();
+        let request = st.help_requests.remove(&id).unwrap();
+        st.help_requests.insert("$request".into(), request);
+    }
+    b.restart().await;
+    b.sends().await;
+
+    b.deliver(HOUSE, vec![reaction("$take", ALICE, "$request", "🙋")])
+        .await;
+    let card: String = b.state().await.confirm_cards.keys().next().unwrap().clone();
+    b.deliver(HOUSE, vec![reaction("$yes", ALICE, &card, "✅")])
+        .await;
+    let sent = b.sent().await;
+    let edits = edits_to(&sent, "$request");
+    assert_eq!(edits.len(), 1, "{sent:?}");
+    assert!(
+        edits[0].0.starts_with("✅ Sorted! alice does Floor ·"),
+        "{edits:?}"
+    );
+    assert_eq!(
+        (edits[0].1.clone(), edits[0].2.clone()),
+        (mentions(&[BOB]), mentions(&[BOB]))
+    );
+    assert!(!reacts_on(&sent, "$request"));
+    // the question (a reply to it) and nothing else
+    let posts = posts_of(&sent);
+    assert_eq!(posts.len(), 1, "{sent:?}");
+    assert_eq!(posts[0].in_reply_to(), Some("$request"));
+    assert_eq!(b.holder_next_week().await, ALICE);
+}
+
+impl Bench {
+    /// Who has next week's turn of the group.
+    async fn holder_next_week(&self) -> String {
+        let (year, week) = state::current_iso_week();
+        let (year, week) = state::add_weeks(year, week, 1);
+        let st = self.state().await;
+        st.slot_assignee(&self.group, 0, Turn::new(year, week, 0))
+            .and_then(|p| p.matrix_id.clone())
+            .unwrap_or_default()
+    }
+
+    /// Bob cleaned Alice's turn of this week early, so she has his next week: in the plan, and
+    /// the trade for the note of it.
+    async fn bob_cleaned_early(&self) -> state::Trade {
+        let (year, week) = state::current_iso_week();
+        let next = state::add_weeks(year, week, 1);
+        let mut st = self.ctx.state.lock().await;
+        let (alice, bob) = (st.persons[0].id.clone(), st.persons[1].id.clone());
+        let change =
+            |(year, week): (i32, u32), from: &str, to: &str, cleaned: bool| state::Reassignment {
+                group_id: self.group.id.clone(),
+                slot_index: 0,
+                iso_year: year,
+                iso_week: week,
+                shift: 0,
+                from: Some(from.into()),
+                from_source: AssignmentSource::RoundRobin,
+                to: Some(to.into()),
+                cleaned,
+            };
+        let trade = state::Trade {
+            changes: vec![
+                change((year, week), &alice, &bob, true),
+                change(next, &bob, &alice, false),
+            ],
+            undone: false,
+        };
+        for c in &trade.changes {
+            st.apply_event(DomainEvent::SlotAssigned {
+                group_id: c.group_id.clone(),
+                slot_index: 0,
+                iso_year: c.iso_year,
+                iso_week: c.iso_week,
+                shift: 0,
+                person_id: c.to.clone(),
+                source: AssignmentSource::Swap,
+                actor_id: None,
+                previous_person_id: c.from.clone(),
+            })
+            .unwrap();
+        }
+        trade
+    }
+}
+
+/// The note of an early swap: posted notifying who it moved, with ↩️; Bob's ↩️ after a restart
+/// edits it in place, notifying nobody, its button not set again; a second ↩️ does nothing.
+#[tokio::test]
+async fn an_early_swap_is_posted_with_its_button_and_edited_in_place_when_swapped_back() {
+    let mut b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+    let trade = b.bob_cleaned_early().await;
+    b.sends().await;
+    let key = mxbot_common::send::SendKey::new("cleaning:test", "early");
+    crate::trades::post_early_swap(
+        &b.ctx,
+        &b.house(),
+        BOB,
+        trade,
+        Some("$bob-done".into()),
+        &key,
+    )
+    .await;
+    let sent = b.sent().await;
+    let note = b.state().await.early_swaps.keys().next().unwrap().clone();
+    let posts = posts_of(&sent);
+    assert_eq!(posts.len(), 1, "{sent:?}");
+    assert!(posts[0].first_line().starts_with("🔄 alice, bob cleaned"));
+    assert_eq!(posts[0].content["m.mentions"], mentions(&[ALICE]));
+    assert_eq!(buttons_of(&sent), [format!("{note} ↩️")]);
+    assert!(b.state().await.early_swaps[&note]
+        .rendered
+        .ends_with("↩️ swaps back"));
+
+    b.restart().await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    b.deliver(HOUSE, vec![reaction("$undo", BOB, &note, "↩️")])
+        .await;
+    let sent = b.sent().await;
+    let edits = edits_to(&sent, &note);
+    assert_eq!(edits.len(), 1, "{sent:?}");
+    assert!(
+        edits[0].0.starts_with("↩️ Swapped back: alice keeps"),
+        "{edits:?}"
+    );
+    assert_eq!(
+        (edits[0].1.clone(), edits[0].2.clone()),
+        (json!({}), json!({}))
+    );
+    assert!(!reacts_on(&sent, &note));
+    assert!(posts_of(&sent).is_empty(), "{sent:?}");
+    let st = b.state().await;
+    assert!(st.early_swaps[&note].trade.undone);
+    assert!(st.early_swaps[&note]
+        .rendered
+        .starts_with("↩️ Swapped back:"));
+    assert_eq!(b.holder_next_week().await, BOB);
+
+    b.restart().await;
+    b.deliver(HOUSE, vec![reaction("$undo-2", BOB, &note, "↩️")])
+        .await;
+    assert!(edits_to(&b.sent().await, &note).is_empty());
+}
+
+/// The answer to a photo of a sheet, as the image before left it (`paper_scans`, no result yet):
+/// Alice's ❌ edits it in place to say so, notifying nobody, its buttons not set again; someone
+/// else's tap does nothing. Another tap of hers, also after a restart, sends the same edit again.
+#[tokio::test]
+async fn a_photo_answer_is_edited_in_place_by_its_senders_tap() {
+    let mut b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+    b.ctx.state.lock().await.paper_scans.insert(
+        "$preview".into(),
+        crate::paper::Proposal {
+            document: "doc".into(),
+            page: 0,
+            user: ALICE.into(),
+            room: HOUSE.into(),
+            source_event: "$photo".into(),
+            changes: Vec::new(),
+            created: chrono::Utc::now(),
+            result: None,
+        },
+    );
+    b.restart().await;
+    b.sends().await;
+
+    b.deliver(HOUSE, vec![reaction("$bob-no", BOB, "$preview", "❌")])
+        .await;
+    assert!(edits_to(&b.sent().await, "$preview").is_empty());
+
+    b.deliver(HOUSE, vec![reaction("$no", ALICE, "$preview", "❌")])
+        .await;
+    let sent = b.sent().await;
+    let cancelled = ("📷 Cleaning sheet".to_owned(), json!({}), json!({}));
+    assert_eq!(
+        edits_to(&sent, "$preview"),
+        std::slice::from_ref(&cancelled)
+    );
+    let edit = sent
+        .iter()
+        .find(|s| s.relates_to() == Some("$preview") && s.rel_type() == Some("m.replace"))
+        .unwrap();
+    assert_eq!(
+        edit.content["m.new_content"]["body"],
+        "📷 Cleaning sheet\nCancelled · nothing changed"
+    );
+    assert!(!reacts_on(&sent, "$preview"));
+    assert!(posts_of(&sent).is_empty(), "{sent:?}");
+    assert_eq!(
+        b.state().await.paper_scans["$preview"].result.as_deref(),
+        Some("Cancelled · nothing changed")
+    );
+
+    b.deliver(HOUSE, vec![reaction("$yes", ALICE, "$preview", "✅")])
+        .await;
+    assert_eq!(
+        edits_to(&b.sent().await, "$preview"),
+        std::slice::from_ref(&cancelled)
+    );
+    b.restart().await;
+    b.deliver(HOUSE, vec![reaction("$yes-2", ALICE, "$preview", "✅")])
+        .await;
+    assert_eq!(edits_to(&b.sent().await, "$preview"), [cancelled]);
+    assert_eq!(
+        b.state().await.paper_scans["$preview"].result.as_deref(),
+        Some("Cancelled · nothing changed")
+    );
+}
