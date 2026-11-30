@@ -911,16 +911,19 @@ pub(crate) fn decide_plan_reconcile_action(
 /// covers a redacted event (redaction empties `content`) without needing a
 /// separate check.
 fn effective_plan_body(evt: &matrix_sdk::deserialized_responses::TimelineEvent) -> Option<String> {
-    let raw: serde_json::Value = evt.kind.raw().deserialize_as().ok()?;
-    if let Some(new_body) = raw
-        .pointer("/unsigned/m.relations/m.replace/content/m.new_content/body")
-        .and_then(|v| v.as_str())
-    {
-        return Some(new_body.to_owned());
+    use matrix_sdk::ruma::events::room::message::OriginalSyncRoomMessageEvent;
+    use mxbot_common::dispatch::{read_message, Read};
+    let message: OriginalSyncRoomMessageEvent = evt.kind.raw().deserialize_as_unchecked().ok()?;
+    if let Some(edit) = message.unsigned.relations.replace {
+        if let Some(Read::Edit(edit)) = read_message(edit.content) {
+            return Some(edit.body);
+        }
     }
-    raw.pointer("/content/body")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
+    match read_message(message.content)? {
+        // the body as sent, every line of it
+        Read::Said(said) => Some(said.raw_body().to_owned()),
+        Read::Edit(_) => None,
+    }
 }
 
 /// Startup self-healing for the current week's pinned plan message: fetch
