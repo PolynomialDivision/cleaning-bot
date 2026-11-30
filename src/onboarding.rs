@@ -26,7 +26,7 @@ use mxbot_common::matrix_sdk::{
     ruma::{OwnedEventId, OwnedUserId, RoomId},
     Room,
 };
-use mxbot_common::{format::Message, reaction, send::SendKey};
+use mxbot_common::{dispatch::Outcome, format::Message, private::Found, reaction, send::SendKey};
 
 use crate::{
     analytics::DomainEvent,
@@ -424,10 +424,12 @@ pub fn migrate_welcomes(state: &mut State) -> bool {
 
 // ── Matrix ────────────────────────────────────────────────────────────────────
 
-/// Welcome `user_id` if they haven't had it yet.
-pub async fn welcome_if_new(ctx: &BotContext, room: &Room, user_id: &OwnedUserId) {
+/// Welcome `user_id` if they haven't had it yet: in their private chat when they have one the
+/// bot may talk in (`private`), else in the cleaning room. While the server cannot say whether
+/// their chat is private, nothing yet: handed back for later.
+pub async fn welcome_if_new(ctx: &BotContext, room: &Room, user_id: &OwnedUserId) -> Outcome {
     if room.room_id() != ctx.room_id {
-        return;
+        return Outcome::Done;
     }
     if ctx
         .state
@@ -436,27 +438,25 @@ pub async fn welcome_if_new(ctx: &BotContext, room: &Room, user_id: &OwnedUserId
         .greeted_users
         .contains(user_id.as_str())
     {
-        return;
+        return Outcome::Done;
     }
-    for candidate in room.client().joined_rooms() {
-        if candidate.room_id() != ctx.room_id
-            && candidate
-                .direct_targets()
-                .iter()
-                .any(|t| t.as_user_id() == Some(user_id.as_ref()))
-            && crate::private::authorized(ctx, &candidate, user_id).await
-        {
+    let accounts = std::slice::from_ref(user_id);
+    match crate::private::find(ctx, &room.client(), accounts).await {
+        Found::Private(chat) => {
             if let Err(e) =
-                post_selector(ctx, &candidate, user_id.as_str(), true, &SendKey::fresh()).await
+                post_selector(ctx, &chat, user_id.as_str(), true, &SendKey::fresh()).await
             {
                 tracing::error!("Private welcome failed: {e}");
             }
-            return;
+            return Outcome::Done;
         }
+        Found::Unsure => return crate::private::ask_again(),
+        Found::None => {}
     }
     if let Err(e) = post_selector(ctx, room, user_id.as_str(), true, &SendKey::fresh()).await {
         tracing::error!("Failed to welcome {user_id}: {e}");
     }
+    Outcome::Done
 }
 
 /// The selector to post for `user_id` in `room_id`.

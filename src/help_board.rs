@@ -4,6 +4,8 @@
 //!
 //! A tap is answered privately when there's a verified private chat with
 //! that person (`private`), else as a reply to the board, addressed to them.
+//! While the server cannot say whether their chat is private, the tap waits
+//! (handed back for later), never answered in the room instead.
 //! Like a group selector tap, the reaction is then taken away again, so the
 //! board keeps its clean row of buttons and the same one works next time.
 //!
@@ -13,10 +15,16 @@
 
 use anyhow::Result;
 use mxbot_common::matrix_sdk::{
-    ruma::{OwnedEventId, OwnedRoomId, OwnedUserId, UserId},
+    ruma::{OwnedEventId, OwnedUserId, UserId},
     Client, Room,
 };
-use mxbot_common::{format::Message, reaction, send::SendKey};
+use mxbot_common::{
+    dispatch::{Member, Outcome},
+    format::Message,
+    private::{Found, Joined, Opened},
+    reaction,
+    send::SendKey,
+};
 
 use crate::{format, BotContext};
 
@@ -92,23 +100,30 @@ pub async fn run(
     user: &OwnedUserId,
     action: Action,
     tap: &SendKey,
-) {
+) -> Outcome {
     let key = tap.part("answer");
     if action == Action::PrivateChat {
-        if let Err(e) = open_private_chat(ctx, client, account, &key).await {
-            tracing::warn!("Could not open a private chat with {account}: {e}");
-            answer(
-                room,
-                board,
-                account,
-                "😕 I couldn't start a private chat with you.\n🔁 Try again later, or invite me yourself.",
-                &tap.part("failed"),
-            )
-            .await;
-        }
-        return;
+        return match open_private_chat(ctx, client, account, &key).await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::warn!("Could not open a private chat with {account}: {e}");
+                answer(
+                    room,
+                    board,
+                    account,
+                    "😕 I couldn't start a private chat with you.\n🔁 Try again later, or invite me yourself.",
+                    &tap.part("failed"),
+                )
+                .await;
+                Outcome::Done
+            }
+        };
     }
-    let private = private_chat(ctx, client, account).await;
+    let private = match private_chat(ctx, client, account).await {
+        Found::Private(chat) => Some(chat),
+        Found::None => None,
+        Found::Unsure => return crate::private::ask_again(),
+    };
     let target = private.as_ref().unwrap_or(room);
     let result: Result<Option<String>> = match action {
         Action::Next => {
@@ -161,7 +176,7 @@ pub async fn run(
     };
     let (text, key) = match result {
         Ok(Some(text)) => (text, key),
-        Ok(None) => return,
+        Ok(None) => return Outcome::Done,
         Err(e) => {
             tracing::warn!("Help board {action:?} for {user} failed: {e}");
             (
@@ -179,6 +194,7 @@ pub async fn run(
         }
         None => answer(room, board, account, &text, &key).await,
     }
+    Outcome::Done
 }
 
 async fn answer(room: &Room, board: &OwnedEventId, user: &UserId, text: &str, key: &SendKey) {
@@ -193,128 +209,77 @@ fn answer_content(board: &OwnedEventId, user: &UserId, text: &str) -> Message {
     format::message(&format!("{user}\n{text}")).reply_to(board)
 }
 
-/// The verified private chat with `user`, if there is one: one the bot
-/// opened for them, or another direct chat: either only if it passes the
-/// `private` check right now.
-/// One the bot opened for another account of theirs counts too (their address moved to the
-/// account they chose, `directory`): it stays theirs.
-pub async fn private_chat(ctx: &BotContext, client: &Client, user: &OwnedUserId) -> Option<Room> {
-    let mut accounts = vec![user.clone()];
-    accounts.extend(ctx.recognised(user).into_iter().filter(|a| a != user));
-    let known: Vec<Room> = {
-        let state = ctx.state.lock().await;
-        accounts
-            .iter()
-            .filter_map(|a| state.private_chats.get(a.as_str()))
-            .filter_map(|chat| OwnedRoomId::try_from(chat.room_id.as_str()).ok())
-            .filter_map(|id| client.get_room(&id))
-            .collect()
-    };
-    let direct = accounts.iter().flat_map(|a| client.get_dm_rooms(a));
-    for room in known.into_iter().chain(direct) {
-        if crate::private::authorized(ctx, &room, user).await {
-            return Some(room);
-        }
-    }
-    None
+/// The verified private chat with `user`, if there is one: one the bot opened for them, or
+/// another direct chat (`private::find_for`). One the bot opened for another account of theirs
+/// counts too (their address moved to the account they chose, `directory`): it stays theirs.
+pub async fn private_chat(ctx: &BotContext, client: &Client, user: &OwnedUserId) -> Found {
+    crate::private::find_for(ctx, client, user).await
 }
 
-/// Say hello in the private chat with `user` (under `key`), or, without one
-/// yet, invite them to a new encrypted one (greeted once they join,
-/// `greet_on_join`).
+/// Say hello in the private chat with `user` (under `key`), or, without one yet, invite them
+/// again to the one they haven't accepted yet or to a new encrypted one (greeted once they join,
+/// `greet_on_join`). The person gets the default power level: only the bot can invite. While
+/// the server cannot say whether their chat is private, nothing: handed back for later.
 async fn open_private_chat(
     ctx: &BotContext,
     client: &Client,
     user: &OwnedUserId,
     key: &SendKey,
-) -> Result<()> {
-    if let Some(chat) = private_chat(ctx, client, user).await {
-        let content = format::message(
-            "👋 Here I am! Ask me anything you'd ask in the cleaning room:\n!next · !plan · !mygroups · !done · !ical",
-        );
-        mxbot_common::send::post(&chat, &content, key).await?;
-        return Ok(());
-    }
-    invite_to_private_chat(ctx, client, user).await
-}
-
-/// Invite `user` to the encrypted private chat the bot opens for them (or
-/// again to the one they haven't accepted yet). Once they join,
-/// `greet_on_join` greets them there with their groups.
-/// For someone without a verified private chat (`private_chat`).
-pub async fn invite_to_private_chat(
-    ctx: &BotContext,
-    client: &Client,
-    user: &OwnedUserId,
-) -> Result<()> {
-    // Still waiting for them to accept an earlier invite: invite again
-    // rather than open a second chat.
-    let pending = ctx
-        .state
-        .lock()
-        .await
-        .private_chats
-        .get(user.as_str())
-        .filter(|chat| !chat.greeted)
-        .and_then(|chat| OwnedRoomId::try_from(chat.room_id.as_str()).ok())
-        .and_then(|id| client.get_room(&id));
-    if let Some(room) = pending {
-        if room.invite_user_by_id(user).await.is_ok() {
-            return Ok(());
+) -> Result<Outcome> {
+    match crate::private::open(ctx, client, user).await? {
+        Opened::Existing(chat) => {
+            let content = format::message(
+                "👋 Here I am! Ask me anything you'd ask in the cleaning room:\n!next · !plan · !mygroups · !done · !ical",
+            );
+            mxbot_common::send::post(&chat, &content, key).await?;
         }
+        Opened::Reinvited(_) | Opened::Created(_) => {}
+        Opened::Unsure => return Ok(crate::private::ask_again()),
     }
-    // The person gets the default power level: only the bot can invite.
-    let room = mxbot_common::private::create_private_dm(
-        client,
-        user,
-        &mxbot_common::private::PREFERRED_ROOM_VERSIONS,
-    )
-    .await?;
-    let mut state = ctx.state.lock().await;
-    state.private_chats.insert(
-        user.to_string(),
-        crate::state::PrivateChat {
-            room_id: room.room_id().to_string(),
-            greeted: false,
-        },
-    );
-    state.save(&ctx.state_path).await?;
-    Ok(())
+    Ok(Outcome::Done)
 }
 
-/// `user` joined `room`: if it's the private chat the bot opened for them,
-/// greet them there: once.
-pub async fn greet_on_join(ctx: &BotContext, room: &Room, user: &OwnedUserId) {
-    let ours = ctx
+/// `member` joined `room`: if it's the private chat the bot opened for them and they haven't
+/// been greeted there, greet them: once (the register, `private`). While the server cannot say
+/// whether it is private, nothing yet: handed back for later.
+pub async fn greet_on_join(ctx: &BotContext, room: &Room, member: &Member) -> Outcome {
+    let user = &member.user;
+    // only a chat that waits for its greeting is asked about
+    let waits = ctx
         .state
         .lock()
         .await
         .private_chats
         .get(user.as_str())
         .is_some_and(|chat| chat.room_id == room.room_id().as_str() && !chat.greeted);
-    if !ours || !crate::private::authorized(ctx, room, user).await {
-        return;
+    if !member.joined() || !waits {
+        return Outcome::Done;
     }
-    {
-        let mut state = ctx.state.lock().await;
-        if let Some(chat) = state.private_chats.get_mut(user.as_str()) {
-            chat.greeted = true;
-        }
-        if let Err(e) = state.save(&ctx.state_path).await {
+    match crate::private::in_cleaning_room(ctx, &room.client(), user).await {
+        crate::private::Access::Yes => {}
+        crate::private::Access::No => return Outcome::Done,
+        crate::private::Access::Unsure => return crate::private::ask_again(),
+    }
+    match ctx.chats(&room.client()).joined(room, member).await {
+        Ok(Joined::Greet) => {}
+        Ok(Joined::Nothing) => return Outcome::Done,
+        Ok(Joined::Unsure) => return crate::private::ask_again(),
+        Err(e) => {
             tracing::error!("Failed to save the private chat with {user}: {e}");
-            return;
+            return Outcome::Done;
         }
     }
     let hello = format::message(&private_hello());
     if let Err(e) = mxbot_common::send::post(room, &hello, &SendKey::fresh()).await {
         tracing::warn!("Failed to greet {user} privately: {e}");
-        return;
+        return Outcome::Done;
     }
     if let Err(e) =
         crate::onboarding::post_selector(ctx, room, user.as_str(), false, &SendKey::fresh()).await
     {
         tracing::warn!("Failed to post {user}'s private group selector: {e}");
     }
+    Outcome::Done
 }
 
 fn private_hello() -> String {

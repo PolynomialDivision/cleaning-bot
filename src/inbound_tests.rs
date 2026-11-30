@@ -329,6 +329,7 @@ async fn cleaning_bot_with(first: impl FnOnce(InboundBuilder) -> InboundBuilder)
         logins: Default::default(),
         acting: None,
         live: Default::default(),
+        privacy: bot.privacy(),
     };
     crate::tracked::open(&ctx, &bot.client, fast_outbox(dir.path()))
         .await
@@ -2952,4 +2953,244 @@ async fn a_chat_not_joined_yet_is_greeted_once_when_they_join() {
         .await;
     assert_eq!(b.sends().await, Vec::<String>::new());
     b.opened_nothing().await;
+}
+
+/// The server's `/state` of Alice's chat, failing (502, as often as asked) while `down` says so,
+/// else private (the bot and Alice, encrypted).
+#[derive(Clone, Default)]
+struct Down(Arc<std::sync::atomic::AtomicBool>);
+
+impl Down {
+    fn set(&self, down: bool) {
+        self.0.store(down, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl wiremock::Respond for Down {
+    fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            return wiremock::ResponseTemplate::new(502);
+        }
+        let member = |who: &str| {
+            json!({"type": "m.room.member", "state_key": who, "sender": who,
+                   "content": {"membership": "join"}, "event_id": format!("$m-{who}"),
+                   "origin_server_ts": 0})
+        };
+        wiremock::ResponseTemplate::new(200).set_body_json(json!([
+            member(BOT_USER),
+            member(ALICE),
+            {"type": "m.room.encryption", "state_key": "", "sender": BOT_USER,
+             "content": {"algorithm": "m.megolm.v1.aes-sha2"}, "event_id": "$enc",
+             "origin_server_ts": 0},
+        ]))
+    }
+}
+
+impl Bench {
+    /// From now on the server cannot say what Alice's chat's state is, until [`Down::set`] says
+    /// otherwise; what the bot held about it is forgotten (it asks).
+    async fn her_chat_state_down(&self) -> Down {
+        let down = Down::default();
+        down.set(true);
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/_matrix/client/v3/rooms/{CHAT}/state"
+            )))
+            .respond_with(down.clone())
+            .with_priority(1)
+            .mount(self.server.server().server())
+            .await;
+        self.bot.privacy().forget(room(CHAT));
+        down
+    }
+
+    /// `events` in `room_id`, one sync, handled; the server gives each out again when asked (a
+    /// retry fetches it).
+    async fn deliver_kept(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
+        for event in &events {
+            let body: Value = serde_json::from_str(event.json().get()).unwrap();
+            let id = body["event_id"].as_str().unwrap().to_owned();
+            // the ID as it is in the path: `$` encoded or not
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path_regex(format!(
+                    r"/rooms/[^/]+/event/[^/]*{}$",
+                    &id[1..]
+                )))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+                .mount(self.server.server().server())
+                .await;
+        }
+        self.deliver(room_id, events).await;
+    }
+
+    /// What the bot sent within 15 seconds, waiting for `n` lines that start with `what` (a second
+    /// message into her chat waits about ten seconds for the encryption's key query in these
+    /// tests, as in `a_chat_not_joined_yet_is_greeted_once_when_they_join`).
+    async fn sent_until(&self, what: &str, n: usize) -> Vec<String> {
+        let mut sent = Vec::new();
+        for _ in 0..300 {
+            sent.extend(self.sends().await);
+            if count(&sent, what) >= n {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        sent
+    }
+}
+
+/// [`cleaning_bot`] whose pipeline's clock goes with tokio's (which [`pass`] moves on).
+async fn cleaning_bot_on_tokio_clock() -> Bench {
+    let (base, start) = (std::time::SystemTime::now(), tokio::time::Instant::now());
+    cleaning_bot_with(move |inbound| inbound.clock(move || base + start.elapsed())).await
+}
+
+/// Let `secs` pass for the pipeline's clock (an event handed back comes again). The clock goes
+/// on at once: what the handlers then send runs on real time (paused, a request's timeout would
+/// fire at once).
+async fn pass(secs: u64) {
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(secs)).await;
+    tokio::time::resume();
+}
+
+/// A tap on the help board or on the plan while the server cannot say whether her chat is
+/// private: no answer in the cleaning room instead (before: the plan and her menu there), both
+/// come in her chat once the server can.
+#[tokio::test]
+async fn taps_while_the_server_cannot_say_whether_her_chat_is_private_are_answered_there_later() {
+    let b = cleaning_bot_on_tokio_clock().await;
+    b.keeps_chats(json!({ALICE: {"room_id": CHAT, "greeted": true}}))
+        .await;
+    let down = b.her_chat_state_down().await;
+    b.sends().await;
+
+    b.deliver_kept(HOUSE, vec![reaction("$board-plan", ALICE, BOARD, "📋")])
+        .await;
+    b.deliver_kept(HOUSE, vec![reaction("$take", ALICE, PLAN, "🙋")])
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let sent = b.sends().await;
+    assert_eq!(
+        count(&sent, "house say"),
+        0,
+        "nothing in the cleaning room: {sent:?}"
+    );
+    assert_eq!(count(&sent, "alice-chat"), 0, "not yet: {sent:?}");
+
+    down.set(false);
+    pass(31).await;
+    let sent = b.sent_until("alice-chat m.room.encrypted", 2).await;
+    assert_eq!(count(&sent, "alice-chat m.room.encrypted"), 2, "{sent:?}");
+    assert_eq!(count(&sent, "house say"), 0, "{sent:?}");
+    b.opened_nothing().await;
+}
+
+/// 💬 while the server cannot say whether her chat is private: no second chat (before: a new
+/// one), "here I am" in her chat once the server can.
+#[tokio::test]
+async fn opening_her_chat_while_the_server_cannot_say_whether_it_is_private_opens_no_second() {
+    let b = cleaning_bot_on_tokio_clock().await;
+    b.keeps_chats(json!({ALICE: {"room_id": CHAT, "greeted": true}}))
+        .await;
+    let down = b.her_chat_state_down().await;
+    b.sends().await;
+
+    b.deliver_kept(HOUSE, vec![reaction("$board-chat", ALICE, BOARD, "💬")])
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(b.asked("POST", "/createRoom").await, 0, "no second chat");
+    let sent = b.sends().await;
+    assert_eq!(count(&sent, "house say"), 0, "{sent:?}");
+
+    down.set(false);
+    pass(31).await;
+    let sent = b.sent_until("alice-chat m.room.encrypted", 1).await;
+    assert_eq!(count(&sent, "alice-chat m.room.encrypted"), 1, "{sent:?}");
+    assert_eq!(count(&sent, "house say"), 0, "{sent:?}");
+    b.opened_nothing().await;
+    assert_eq!(
+        b.chats().await,
+        json!({ALICE: {"room_id": CHAT, "greeted": true}})
+    );
+}
+
+/// Her joining the chat the bot opened while the server cannot say whether it is private: greeted
+/// once the server can (before: never).
+#[tokio::test]
+async fn her_join_while_the_server_cannot_say_whether_her_chat_is_private_is_greeted_later() {
+    let b = cleaning_bot_on_tokio_clock().await;
+    b.keeps_chats(json!({ALICE: {"room_id": CHAT, "greeted": false}}))
+        .await;
+    let down = b.her_chat_state_down().await;
+    b.sends().await;
+
+    b.deliver_kept(CHAT, vec![joins("$joined", ALICE, Some("invite"))])
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(b.sends().await, Vec::<String>::new(), "not yet");
+    assert_eq!(
+        b.chats().await,
+        json!({ALICE: {"room_id": CHAT, "greeted": false}})
+    );
+
+    down.set(false);
+    pass(31).await;
+    let sent = b.sent_until("alice-chat m.room.encrypted", 2).await;
+    assert_eq!(count(&sent, "alice-chat m.room.encrypted"), 2, "{sent:?}");
+    assert_eq!(
+        b.chats().await,
+        json!({ALICE: {"room_id": CHAT, "greeted": true}})
+    );
+    b.opened_nothing().await;
+}
+
+/// Her first visit to the cleaning room while the server cannot say whether her direct chat with
+/// the bot is private: no welcome in the cleaning room instead (before: there), it comes in her
+/// chat once the server can.
+#[tokio::test]
+async fn a_welcome_while_the_server_cannot_say_whether_her_chat_is_private_comes_there_later() {
+    let b = cleaning_bot_on_tokio_clock().await;
+    b.server.direct(&b.bot, room(CHAT), user(ALICE)).await;
+    b.ctx.state.lock().await.greeted_users.remove(ALICE);
+    let down = b.her_chat_state_down().await;
+    b.sends().await;
+
+    b.deliver_kept(HOUSE, vec![joins("$alice-comes", ALICE, None)])
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let sent = b.sends().await;
+    assert_eq!(
+        count(&sent, "house"),
+        0,
+        "nothing in the cleaning room: {sent:?}"
+    );
+    assert!(!b.state().await.greeted_users.contains(ALICE));
+
+    down.set(false);
+    pass(31).await;
+    let sent = b.sent_until("alice-chat m.room.encrypted", 1).await;
+    assert_eq!(count(&sent, "alice-chat m.room.encrypted"), 1, "{sent:?}");
+    assert_eq!(count(&sent, "house"), 0, "{sent:?}");
+    assert!(b.state().await.greeted_users.contains(ALICE));
+    b.opened_nothing().await;
+}
+
+/// Her command in her chat while the server cannot say whether it is private: answered there once
+/// the server can (before: never).
+#[tokio::test]
+async fn her_command_while_the_server_cannot_say_whether_her_chat_is_private_is_answered_later() {
+    let b = cleaning_bot_on_tokio_clock().await;
+    let down = b.her_chat_state_down().await;
+    b.sends().await;
+
+    b.deliver_kept(CHAT, vec![text("$private-plan", ALICE, "!plan")])
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(b.sends().await, Vec::<String>::new(), "not yet");
+
+    down.set(false);
+    pass(31).await;
+    let sent = b.sent_until("alice-chat m.room.encrypted", 1).await;
+    assert_eq!(sent, ["alice-chat m.room.encrypted"]);
 }

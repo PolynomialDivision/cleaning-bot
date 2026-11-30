@@ -162,6 +162,7 @@ fn context(state: State) -> (BotContext, PathBuf) {
         logins: Default::default(),
         acting: None,
         live: Default::default(),
+        privacy: Default::default(),
     };
     (ctx, path)
 }

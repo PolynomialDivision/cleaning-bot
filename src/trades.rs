@@ -27,8 +27,10 @@ use mxbot_common::matrix_sdk::{
     Room,
 };
 use mxbot_common::{
+    dispatch::Outcome,
     format::{Message, Notify},
     live::View,
+    private::Found,
     reaction,
     send::SendKey,
 };
@@ -1290,8 +1292,8 @@ pub async fn post_request(
 
 /// A reaction in the cleaning room that may be about swapping: 🆘 on the
 /// plan or a reminder; 🙋, 🔄 or ↩️ on a request; ↩️ on an early swap.
-/// Returns whether it was one of these (and so needs nothing else). What it sends goes out
-/// under `tap`, the tap's own key.
+/// Returns, when it was one of these (and so needs nothing else), what became of it. What it
+/// sends goes out under `tap`, the tap's own key.
 pub async fn on_reaction(
     ctx: &BotContext,
     room: &Room,
@@ -1300,7 +1302,7 @@ pub async fn on_reaction(
     reacted_to: &str,
     key: &str,
     tap: &SendKey,
-) -> bool {
+) -> Option<Outcome> {
     let what = {
         let state = ctx.state.lock().await;
         let on_request = state.help_requests.contains_key(reacted_to);
@@ -1329,9 +1331,7 @@ pub async fn on_reaction(
             None
         }
     };
-    let Some(what) = what else {
-        return false;
-    };
+    let what = what?;
     let today = crate::state::today();
     match what {
         Tap::Ask(week, on_plan, swap) => {
@@ -1366,14 +1366,16 @@ pub async fn on_reaction(
             consume(room, reaction_id).await;
         }
         Tap::TakeMenu => {
-            take_menu(ctx, room, sender, reacted_to, tap).await;
+            if let Outcome::RetryIn(after) = take_menu(ctx, room, sender, reacted_to, tap).await {
+                return Some(Outcome::RetryIn(after));
+            }
             consume(room, reaction_id).await;
         }
         Tap::EarlyUndo => {
             undo_early(ctx, room, sender.as_str(), reacted_to, None, today, tap).await
         }
     }
-    true
+    Some(Outcome::Done)
 }
 
 /// What a 🆘 or 🔄 on the plan or a reminder asks for.
@@ -1565,9 +1567,21 @@ async fn confirm(
 }
 
 /// 🙋 on the plan (`plan_id`): the sender's menu of turns to take over, in
-/// their private chat if they have one, else under the plan.
-async fn take_menu(ctx: &BotContext, room: &Room, sender: &UserId, plan_id: &str, key: &SendKey) {
-    let private = crate::help_board::private_chat(ctx, &room.client(), &sender.to_owned()).await;
+/// their private chat if they have one, else under the plan. While the server cannot say
+/// whether their chat is private: nothing yet, handed back for later.
+async fn take_menu(
+    ctx: &BotContext,
+    room: &Room,
+    sender: &UserId,
+    plan_id: &str,
+    key: &SendKey,
+) -> Outcome {
+    let private =
+        match crate::help_board::private_chat(ctx, &room.client(), &sender.to_owned()).await {
+            Found::Private(chat) => Some(chat),
+            Found::None => None,
+            Found::Unsure => return crate::private::ask_again(),
+        };
     let target = private.as_ref().unwrap_or(room);
     let relation = match (&private, plan_id.parse::<OwnedEventId>()) {
         (None, Ok(plan)) => Some(crate::commands::Answer::Reply(plan)),
@@ -1587,6 +1601,7 @@ async fn take_menu(ctx: &BotContext, room: &Room, sender: &UserId, plan_id: &str
         }
         Err(e) => tracing::warn!("Failed to post a take menu: {e}"),
     }
+    Outcome::Done
 }
 
 /// Bring the questions about `request_id` (all, without one) up to date: edited where what

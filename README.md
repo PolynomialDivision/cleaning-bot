@@ -377,23 +377,27 @@ weeks not planned yet are planned this way.
 ### Private chats
 
 For a resident, a room other than the cleaning room counts as a private chat
-only if, according to the server's current state (fetched for every command,
-reaction and redaction there):
+only if:
 
-1. the bot is in the cleaning room, and the resident and the bot are both
-   joined members of it;
-2. the private room has exactly two members (the bot and the resident) and
-   nobody else invited or knocking;
-3. the private room is end-to-end encrypted (Megolm).
+1. the bot is in the cleaning room, and the resident is a joined member of it,
+   asked of the server for every command, reaction and redaction there;
+2. the private room is the bot and the resident, both joined, nobody else
+   joined, invited or knocking, its join rule `invite`, end-to-end encrypted
+   (Megolm). This is the fleet's one verdict (`mxbot_common::private`): asked
+   of the server, then held for up to ten minutes while the room's state, as
+   the sync brings it, says nothing against it.
 
-Anything else, or any error fetching the state, means no access. (The check
-runs right before each answer; someone joining in the moment between check
-and answer isn't caught.) Display
-names and `m.direct` never decide this (`m.direct` is only used to find an
-existing chat for a welcome). The bot only joins a chat it is invited to if
-the inviter is allowed by `security.allowed_inviters`, so residents who
-should use it privately need to be listed there (or `"all"`). Changes made
-from a private chat update the plan in the cleaning room.
+Anything else means no access. When the server cannot say (it does not
+answer, or answers that it is overloaded), nothing is done yet: the command or
+tap is handled again about 30 seconds later, and the bot neither answers in
+the cleaning room instead nor opens a second chat. Display names and `m.direct`
+never decide this (`m.direct` only helps find an existing chat). The chats the
+bot opened are kept in `state.json` (`private_chats`) and found, opened,
+invited to again and greeted through the fleet's register of private chats.
+The bot only joins a chat it is invited to if the inviter is allowed by
+`security.allowed_inviters`, so residents who should use it privately need to
+be listed there (or `"all"`). Changes made from a private chat update the plan
+in the cleaning room.
 
 ### The house directory: who lives here (`[directory]`)
 

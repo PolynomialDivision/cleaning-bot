@@ -34,6 +34,8 @@ mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", fea
 wiremock = "0.6"
 # Requests against the website's router (src/web/tests.rs).
 tower    = { version = "0.5", features = ["util"] }
+# The test clock, for what the pipeline hands over again later (`Outcome::RetryIn`).
+tokio    = { version = "1", features = ["test-util"] }
 
 # A panic anywhere ends the bot and Docker restarts it, as a supervised task
 # that ends does (mxbot_common::supervise).

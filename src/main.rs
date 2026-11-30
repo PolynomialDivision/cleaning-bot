@@ -1,11 +1,17 @@
 // Tests build fixtures by tweaking `Default` values field by field.
 #![cfg_attr(test, allow(clippy::field_reassign_with_default))]
+// tokio's test clock (`test-util`, a dev-dependency feature, which a build of all targets turns
+// on for the bot too) nests the futures of the calendar sync deeper than the compiler's default
+// layout depth.
+#![recursion_limit = "256"]
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use mxbot_common::{
-    dispatch::{Event, InboundBuilder, Kind, Lanes, Member, Reaction, Redaction, Rooms, Said},
+    dispatch::{
+        Event, InboundBuilder, Kind, Lanes, Member, Outcome, Reaction, Redaction, Rooms, Said,
+    },
     matrix_sdk::ruma::{
         events::room::message::{MessageType, RoomMessageEventContent},
         EventId, OwnedEventId, OwnedRoomId, OwnedUserId, UserId,
@@ -104,6 +110,8 @@ pub struct BotContext {
     pub acting: Option<OwnedUserId>,
     /// The messages the bot keeps up to date by editing them (`tracked`), once open.
     pub live: tracked::Slot,
+    /// The bot's one verdict on its private chats (`private`), shared with its admin console.
+    pub privacy: mxbot_common::private::Verdicts,
 }
 
 impl BotContext {
@@ -275,6 +283,7 @@ async fn main() -> Result<()> {
         logins: Arc::default(),
         acting: None,
         live: Arc::default(),
+        privacy: bot.privacy(),
     };
     // The plan, the reminders and the other messages edited in place (`tracked`); what had to
     // wait goes out in its own task.
@@ -368,8 +377,9 @@ fn command_lines(body: &str) -> Vec<&str> {
 }
 
 /// Whether the bot takes `event` (of `kind`) from its room: anything from the cleaning room.
-/// From any other room only a resident's private chat counts, as the server confirms it
-/// (`private`), and of messages there only commands and pictures, the ones the bot acts on:
+/// From any other room only a private chat of the sender's counts, as the one verdict says (or
+/// one the server could not say about yet: the handler asks again, `private::check`, with the
+/// bot's rule), and of messages there only commands and pictures, the ones the bot acts on:
 /// other text and edits are not asked about. A join counts in every room (welcome and greeting
 /// look at the room themselves).
 async fn takes(ctx: &BotContext, event: &Event, kind: Kind) -> bool {
@@ -387,11 +397,35 @@ async fn takes(ctx: &BotContext, event: &Event, kind: Kind) -> bool {
                     MessageType::Text(text) => !command_lines(&text.body).is_empty(),
                     _ => false,
                 });
-            acts_on && private::authorized(ctx, &event.room, &event.sender).await
+            acts_on && maybe_private(ctx, &event.room, &event.sender).await
         }
-        Kind::Reaction | Kind::Redaction => {
-            private::authorized(ctx, &event.room, &event.sender).await
-        }
+        Kind::Reaction | Kind::Redaction => maybe_private(ctx, &event.room, &event.sender).await,
+    }
+}
+
+/// `room` is `sender`'s private chat as the one verdict says, or the server could not say yet.
+async fn maybe_private(
+    ctx: &BotContext,
+    room: &mxbot_common::matrix_sdk::Room,
+    sender: &UserId,
+) -> bool {
+    !matches!(
+        ctx.privacy.of(room, sender).await,
+        mxbot_common::private::Privacy::NotPrivate(_)
+    )
+}
+
+/// An event from another room than the cleaning room, which `takes` let through: acted on only
+/// in a private chat of the sender's the bot may talk in now (`private::check`); handed back for
+/// later while the server cannot say.
+async fn from_private_chat(ctx: &BotContext, event: &Event) -> Option<Outcome> {
+    if event.room.room_id() == ctx.room_id {
+        return None;
+    }
+    match private::check(ctx, &event.room, &event.sender).await {
+        private::Access::Yes => None,
+        private::Access::No => Some(Outcome::Done),
+        private::Access::Unsure => Some(private::ask_again()),
     }
 }
 
@@ -464,13 +498,18 @@ async fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
 }
 
 /// Commands (every `!` line of a message) and pictures for the paper.
-async fn on_message(ctx: &BotContext, event: Event, said: Said) {
+async fn on_message(ctx: &BotContext, event: Event, said: Said) -> Outcome {
     // An admin's `!` message in their direct chat (the console passed it): their commands,
     // answered there. Anything else the console passed counts only as `takes` says, as it did
     // before (only a `!` message made it the admin's).
     let admin_dm = event.console && said.raw_body().trim().starts_with('!');
-    if event.console && !admin_dm && !takes(ctx, &event, Kind::Message).await {
-        return;
+    if !admin_dm {
+        if event.console && !takes(ctx, &event, Kind::Message).await {
+            return Outcome::Done;
+        }
+        if let Some(outcome) = from_private_chat(ctx, &event).await {
+            return outcome;
+        }
     }
     let room = &event.room;
     let client = room.client();
@@ -482,14 +521,14 @@ async fn on_message(ctx: &BotContext, event: Event, said: Said) {
         if let Err(e) = paper::image(&ctx, room, &sender, &event.event_id, image).await {
             error!("Paper scan failed: {e}");
         }
-        return;
+        return Outcome::Done;
     }
     if !said.is_text() {
-        return;
+        return Outcome::Done;
     }
     let cmd_lines = command_lines(said.raw_body());
     if cmd_lines.is_empty() {
-        return;
+        return Outcome::Done;
     }
     let private = room.room_id() != ctx.room_id;
     let _operation = ctx.operations.lock().await;
@@ -526,7 +565,7 @@ async fn on_message(ctx: &BotContext, event: Event, said: Said) {
         state.processed_commands.insert(key);
         if let Err(e) = state.save(&ctx.state_path).await {
             error!("Cannot persist command replay guard: {e}");
-            return;
+            return Outcome::Done;
         }
     }
     if !replies.is_empty() {
@@ -561,17 +600,24 @@ async fn on_message(ctx: &BotContext, event: Event, said: Said) {
         }
     }
     if !private {
-        onboarding::welcome_if_new(&ctx, room, &sender).await;
+        // the commands are done (`processed_commands`): handed back, they are not run again
+        if let Outcome::RetryIn(after) = onboarding::welcome_if_new(&ctx, room, &sender).await {
+            return Outcome::RetryIn(after);
+        }
     }
     onboarding::refresh_all_selectors(&ctx, &client).await;
+    Outcome::Done
 }
 
 /// A reaction: a paper confirmation, a selector, turn menu or help board button, a swap, or a
 /// ✅ on the plan or a reminder.
-async fn on_reaction(ctx: &BotContext, event: Event, reaction: Reaction) {
+async fn on_reaction(ctx: &BotContext, event: Event, reaction: Reaction) -> Outcome {
     // From an admin's direct chat, as from any room: only as `takes` says.
     if event.console && !takes(ctx, &event, Kind::Reaction).await {
-        return;
+        return Outcome::Done;
+    }
+    if let Some(outcome) = from_private_chat(ctx, &event).await {
+        return outcome;
     }
     let room = &event.room;
     let client = room.client();
@@ -587,7 +633,7 @@ async fn on_reaction(ctx: &BotContext, event: Event, reaction: Reaction) {
         .redacted_reactions
         .contains(event.event_id.as_str())
     {
-        return;
+        return Outcome::Done;
     }
     let reacted_to = reaction.target.to_string();
     let emoji_key = reaction.key.clone();
@@ -600,18 +646,20 @@ async fn on_reaction(ctx: &BotContext, event: Event, reaction: Reaction) {
     match paper::reaction(&ctx, room, &sender, &reacted_to, &emoji_key).await {
         Ok(true) => {
             onboarding::consume_tap(room, &event.event_id).await;
-            return;
+            return Outcome::Done;
         }
         Err(e) => {
             error!("Paper confirmation failed: {e}");
-            return;
+            return Outcome::Done;
         }
         Ok(false) => {}
     }
 
-    // A first reaction here is a first visit too.
+    // A first reaction here is a first visit too. Handed back before the tap did anything.
     if room.room_id() == ctx.room_id {
-        onboarding::welcome_if_new(&ctx, room, &sender).await;
+        if let Outcome::RetryIn(after) = onboarding::welcome_if_new(&ctx, room, &sender).await {
+            return Outcome::RetryIn(after);
+        }
     }
 
     // ── Group selector tap ────────────────────────────────────────
@@ -660,7 +708,7 @@ async fn on_reaction(ctx: &BotContext, event: Event, reaction: Reaction) {
             if saved && recorded {
                 onboarding::consume_tap(room, &event.event_id).await;
             }
-            return;
+            return Outcome::Done;
         }
     }
 
@@ -676,7 +724,7 @@ async fn on_reaction(ctx: &BotContext, event: Event, reaction: Reaction) {
     )
     .await
     {
-        return;
+        return Outcome::Done;
     }
 
     // ── Help board button ─────────────────────────────────────────
@@ -684,9 +732,9 @@ async fn on_reaction(ctx: &BotContext, event: Event, reaction: Reaction) {
         room.room_id() == ctx.room_id && ctx.state.lock().await.help_boards.contains(&reacted_to);
     if on_board {
         let Some(action) = help_board::action_for(&emoji_key) else {
-            return;
+            return Outcome::Done;
         };
-        help_board::run(
+        let outcome = help_board::run(
             &ctx,
             &client,
             room,
@@ -697,14 +745,17 @@ async fn on_reaction(ctx: &BotContext, event: Event, reaction: Reaction) {
             &key,
         )
         .await;
+        if let Outcome::RetryIn(after) = outcome {
+            return Outcome::RetryIn(after);
+        }
         // Take the button press back, so it can be pressed again.
         onboarding::consume_tap(room, &event.event_id).await;
-        return;
+        return Outcome::Done;
     }
 
     // ── Swapping: 🆘 on the plan, taps on a request or an early swap ──
-    if room.room_id() == ctx.room_id
-        && trades::on_reaction(
+    if room.room_id() == ctx.room_id {
+        if let Some(outcome) = trades::on_reaction(
             &ctx,
             room,
             &event.event_id,
@@ -714,12 +765,13 @@ async fn on_reaction(ctx: &BotContext, event: Event, reaction: Reaction) {
             &key,
         )
         .await
-    {
-        return;
+        {
+            return outcome;
+        }
     }
 
     if room.room_id() != ctx.room_id || emoji_key != "✅" {
-        return;
+        return Outcome::Done;
     }
 
     // ── Consolidated weekly plan reaction ─────────────────────────
@@ -736,7 +788,7 @@ async fn on_reaction(ctx: &BotContext, event: Event, reaction: Reaction) {
                 .map(|r| (r.iso_year, r.iso_week))
         })
     else {
-        return;
+        return Outcome::Done;
     };
     match reactions::plan_done(&mut state, event.event_id.as_str(), &sender_mxid, plan_week) {
         Ok(reactions::PlanDone::Seen) => {}
@@ -758,7 +810,7 @@ async fn on_reaction(ctx: &BotContext, event: Event, reaction: Reaction) {
         Ok(outcome @ (reactions::PlanDone::Marked | reactions::PlanDone::SwappedEarly(_))) => {
             if let Err(e) = state.save(&ctx.state_path).await {
                 tracing::error!("Failed to save after plan reaction: {e}");
-                return;
+                return Outcome::Done;
             }
             drop(state);
             if let Some(r) = client.get_room(&ctx.room_id) {
@@ -779,11 +831,15 @@ async fn on_reaction(ctx: &BotContext, event: Event, reaction: Reaction) {
         }
         Err(e) => tracing::error!("Marking plan reaction done failed: {e}"),
     }
+    Outcome::Done
 }
 
 /// A redaction: undo a ✅, a 🆘 or a group selector tap. (The bot's own redactions, which
 /// only clear consumed taps, go to no handler.)
-async fn on_redaction(ctx: &BotContext, event: Event, redaction: Redaction) {
+async fn on_redaction(ctx: &BotContext, event: Event, redaction: Redaction) -> Outcome {
+    if let Some(outcome) = from_private_chat(ctx, &event).await {
+        return outcome;
+    }
     let room = &event.room;
     let client = room.client();
     let _operation = ctx.operations.lock().await;
@@ -791,7 +847,7 @@ async fn on_redaction(ctx: &BotContext, event: Event, redaction: Redaction) {
     let sender = ctx.person_account(&event.sender).await;
 
     let Some(redacted_id) = redaction.target.as_ref().map(ToString::to_string) else {
-        return;
+        return Outcome::Done;
     };
     let mut state = ctx.state.lock().await;
     let outcome = reactions::redaction(
@@ -802,7 +858,7 @@ async fn on_redaction(ctx: &BotContext, event: Event, redaction: Redaction) {
         &redacted_id,
     );
     if outcome == reactions::Redaction::Refused {
-        return;
+        return Outcome::Done;
     }
     if let Err(e) = state.save(&ctx.state_path).await {
         error!("Failed to save after a redaction: {e}");
@@ -823,17 +879,20 @@ async fn on_redaction(ctx: &BotContext, event: Event, redaction: Redaction) {
     if room.room_id() == ctx.room_id {
         trades::on_redaction(&ctx, room, sender.as_str(), &redacted_id).await;
     }
+    Outcome::Done
 }
 
 /// A join (not a profile change): welcome new users, greet one accepting the private chat the
 /// bot opened for them.
-async fn on_member(ctx: &BotContext, event: Event, member: Member) {
+async fn on_member(ctx: &BotContext, event: Event, member: Member) -> Outcome {
     if !member.joined() {
-        return;
+        return Outcome::Done;
     }
     let _operation = ctx.operations.lock().await;
     let person = ctx.person_account(&member.user).await;
-    onboarding::welcome_if_new(ctx, &event.room, &person).await;
+    if let Outcome::RetryIn(after) = onboarding::welcome_if_new(ctx, &event.room, &person).await {
+        return Outcome::RetryIn(after);
+    }
     // Someone accepting the private chat the bot opened for them.
-    help_board::greet_on_join(ctx, &event.room, &member.user).await;
+    help_board::greet_on_join(ctx, &event.room, &member).await
 }

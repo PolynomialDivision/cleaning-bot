@@ -714,7 +714,10 @@ async fn tell(
     };
     let text = where_it_is(&name, web_url);
     for account in accounts {
-        let Some(chat) = crate::help_board::private_chat(ctx, client, &account).await else {
+        // not now while the server cannot say: the next round tells them
+        let mxbot_common::private::Found::Private(chat) =
+            crate::help_board::private_chat(ctx, client, &account).await
+        else {
             continue;
         };
         let content = crate::format::message(&text);
