@@ -60,9 +60,10 @@ pub(crate) const REMINDER_BUTTONS: [&str; 2] = ["✅", crate::trades::ASK];
 pub async fn run(ctx: BotContext, client: Client, alive: Alive) {
     info!("Scheduler started");
     alive.expect_every(std::time::Duration::from_secs(30 * 60));
+    let mut scheduler = Scheduler::new(ctx, client);
     loop {
         alive.tick();
-        match tick(&ctx, &client).await {
+        match scheduler.round_at(chrono::Utc::now()).await {
             Ok(()) => alive.ok(),
             Err(e) => {
                 error!("Scheduler error: {e}");
@@ -241,14 +242,44 @@ fn record_shown(state: &mut crate::state::State, shown: &[ShownSlot], today: chr
     }
 }
 
+/// The scheduler's rounds; a test gives each its time.
+pub(crate) struct Scheduler {
+    ctx: BotContext,
+    client: Client,
+}
+
+impl Scheduler {
+    pub(crate) fn new(ctx: BotContext, client: Client) -> Self {
+        Self { ctx, client }
+    }
+
+    /// One round at `now`.
+    pub(crate) async fn round_at(
+        &mut self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        tick_at(&self.ctx, &self.client, now).await
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn tick(ctx: &BotContext, client: &Client) -> anyhow::Result<()> {
+    tick_at(ctx, client, chrono::Utc::now()).await
+}
+
+async fn tick_at(
+    ctx: &BotContext,
+    client: &Client,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<()> {
     let _operation = ctx.operations.lock().await;
-    let local_now = chrono::Utc::now().with_timezone(&ctx.config.schedule.timezone);
+    let local_now = now.with_timezone(&ctx.config.schedule.timezone);
     let local_weekday = local_now.weekday().num_days_from_monday() as u8;
     let today = local_now.date_naive();
     let remind_at = ctx.config.schedule.reminder_time;
     let after_hour = (local_now.hour(), local_now.minute()) >= (remind_at.hour, remind_at.minute);
-    let (year, week) = current_iso_week();
+    // the week of `today` (`current_iso_week` in the same zone, at `now`)
+    let (year, week) = (today.iso_week().year(), today.iso_week().week());
 
     roll_planning_horizon(ctx).await?;
 

@@ -1,0 +1,718 @@
+{
+  "paper_documents": {},
+  "paper_scans": {},
+  "paper_style": "days",
+  "paper_styles": {},
+  "persons": [
+    {
+      "id": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+      "display_name": "alice",
+      "active": true,
+      "matrix_id": "@alice:example.org"
+    },
+    {
+      "id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+      "display_name": "bob",
+      "active": true,
+      "matrix_id": "@bob:example.org"
+    },
+    {
+      "id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+      "display_name": "carol",
+      "active": true,
+      "matrix_id": "@carol:example.org"
+    }
+  ],
+  "cleaning_groups": [
+    {
+      "id": "kitchen",
+      "name": "Kitchen",
+      "member_ids": [
+        "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+        "5266e261-71c9-475d-9c6c-c682e2c96db8",
+        "6109704f-06f6-4a1d-b887-8c67365e5c22"
+      ],
+      "rotation_queue": [
+        "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+        "5266e261-71c9-475d-9c6c-c682e2c96db8",
+        "6109704f-06f6-4a1d-b887-8c67365e5c22"
+      ],
+      "room_names": [],
+      "room_weights": {},
+      "slots": [],
+      "weight": 1.0,
+      "is_active": true,
+      "rhythm": {
+        "every_weeks": 1,
+        "shift_starts": [],
+        "shift_ends": [],
+        "effective_from": null,
+        "previous": []
+      }
+    },
+    {
+      "id": "bath",
+      "name": "Bath",
+      "member_ids": [
+        "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+        "5266e261-71c9-475d-9c6c-c682e2c96db8",
+        "6109704f-06f6-4a1d-b887-8c67365e5c22"
+      ],
+      "rotation_queue": [
+        "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+        "5266e261-71c9-475d-9c6c-c682e2c96db8",
+        "6109704f-06f6-4a1d-b887-8c67365e5c22"
+      ],
+      "room_names": [],
+      "room_weights": {},
+      "slots": [],
+      "weight": 1.0,
+      "is_active": true,
+      "rhythm": {
+        "every_weeks": 1,
+        "shift_starts": [
+          0,
+          3
+        ],
+        "shift_ends": [
+          2,
+          6
+        ],
+        "effective_from": null,
+        "previous": []
+      }
+    }
+  ],
+  "slot_assignments": [
+    {
+      "group_id": "kitchen",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 12,
+      "shift": 0,
+      "person_id": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 12,
+      "shift": 0,
+      "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 12,
+      "shift": 1,
+      "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "kitchen",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 13,
+      "shift": 0,
+      "person_id": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 13,
+      "shift": 0,
+      "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 13,
+      "shift": 1,
+      "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "kitchen",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 14,
+      "shift": 0,
+      "person_id": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 14,
+      "shift": 0,
+      "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 14,
+      "shift": 1,
+      "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "kitchen",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 15,
+      "shift": 0,
+      "person_id": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 15,
+      "shift": 0,
+      "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 15,
+      "shift": 1,
+      "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "kitchen",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 43,
+      "shift": 0,
+      "person_id": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 43,
+      "shift": 0,
+      "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 43,
+      "shift": 1,
+      "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "kitchen",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 44,
+      "shift": 0,
+      "person_id": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 44,
+      "shift": 0,
+      "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 44,
+      "shift": 1,
+      "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "kitchen",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 45,
+      "shift": 0,
+      "person_id": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 45,
+      "shift": 0,
+      "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 45,
+      "shift": 1,
+      "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "kitchen",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 46,
+      "shift": 0,
+      "person_id": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 46,
+      "shift": 0,
+      "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2027,
+      "iso_week": 46,
+      "shift": 1,
+      "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "kitchen",
+      "slot_index": 0,
+      "iso_year": 2026,
+      "iso_week": 49,
+      "shift": 0,
+      "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "kitchen",
+      "slot_index": 0,
+      "iso_year": 2026,
+      "iso_week": 50,
+      "shift": 0,
+      "person_id": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "kitchen",
+      "slot_index": 0,
+      "iso_year": 2026,
+      "iso_week": 51,
+      "shift": 0,
+      "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "kitchen",
+      "slot_index": 0,
+      "iso_year": 2026,
+      "iso_week": 52,
+      "shift": 0,
+      "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2026,
+      "iso_week": 49,
+      "shift": 0,
+      "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2026,
+      "iso_week": 49,
+      "shift": 1,
+      "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2026,
+      "iso_week": 50,
+      "shift": 0,
+      "person_id": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2026,
+      "iso_week": 50,
+      "shift": 1,
+      "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2026,
+      "iso_week": 51,
+      "shift": 0,
+      "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2026,
+      "iso_week": 51,
+      "shift": 1,
+      "person_id": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2026,
+      "iso_week": 52,
+      "shift": 0,
+      "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+      "source": "round_robin"
+    },
+    {
+      "group_id": "bath",
+      "slot_index": 0,
+      "iso_year": 2026,
+      "iso_week": 52,
+      "shift": 1,
+      "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+      "source": "round_robin"
+    }
+  ],
+  "completions": [],
+  "swap_requests": [],
+  "absences": [],
+  "sent_reminders": [
+    {
+      "group_id": "*",
+      "iso_year": 2027,
+      "iso_week": 12,
+      "shift": 0,
+      "kind": "initial",
+      "sent_at": "2026-11-30T22:32:21.826145821Z"
+    },
+    {
+      "group_id": "bath",
+      "iso_year": 2027,
+      "iso_week": 12,
+      "shift": 0,
+      "kind": "final",
+      "sent_at": "2026-11-30T22:32:21.845401028Z"
+    }
+  ],
+  "event_log": [
+    {
+      "id": "365b49ec-b04c-43f8-beba-c1c26620e78c",
+      "timestamp": "2026-11-30T22:32:21.815246600Z",
+      "event": {
+        "kind": "slot_assigned",
+        "group_id": "kitchen",
+        "slot_index": 0,
+        "iso_year": 2026,
+        "iso_week": 49,
+        "shift": 0,
+        "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+        "source": "round_robin",
+        "actor_id": null,
+        "previous_person_id": null
+      }
+    },
+    {
+      "id": "ce4fa9de-082d-40d9-8ecb-dc8b882b5106",
+      "timestamp": "2026-11-30T22:32:21.815248840Z",
+      "event": {
+        "kind": "slot_assigned",
+        "group_id": "kitchen",
+        "slot_index": 0,
+        "iso_year": 2026,
+        "iso_week": 50,
+        "shift": 0,
+        "person_id": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+        "source": "round_robin",
+        "actor_id": null,
+        "previous_person_id": null
+      }
+    },
+    {
+      "id": "d29e9919-a9ff-4348-bd26-70c38bb794c8",
+      "timestamp": "2026-11-30T22:32:21.815250560Z",
+      "event": {
+        "kind": "slot_assigned",
+        "group_id": "kitchen",
+        "slot_index": 0,
+        "iso_year": 2026,
+        "iso_week": 51,
+        "shift": 0,
+        "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+        "source": "round_robin",
+        "actor_id": null,
+        "previous_person_id": null
+      }
+    },
+    {
+      "id": "45aafa08-d311-4b4b-a53d-0d2edb7a87e6",
+      "timestamp": "2026-11-30T22:32:21.815252040Z",
+      "event": {
+        "kind": "slot_assigned",
+        "group_id": "kitchen",
+        "slot_index": 0,
+        "iso_year": 2026,
+        "iso_week": 52,
+        "shift": 0,
+        "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+        "source": "round_robin",
+        "actor_id": null,
+        "previous_person_id": null
+      }
+    },
+    {
+      "id": "bddf1bdd-3171-4529-995e-de3414d9c24d",
+      "timestamp": "2026-11-30T22:32:21.815255660Z",
+      "event": {
+        "kind": "rotation_queue_set",
+        "group_id": "kitchen",
+        "queue": [
+          "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+          "5266e261-71c9-475d-9c6c-c682e2c96db8",
+          "6109704f-06f6-4a1d-b887-8c67365e5c22"
+        ]
+      }
+    },
+    {
+      "id": "6041426c-d883-42f4-baa7-dbffc9b1376f",
+      "timestamp": "2026-11-30T22:32:21.815257660Z",
+      "event": {
+        "kind": "slot_assigned",
+        "group_id": "bath",
+        "slot_index": 0,
+        "iso_year": 2026,
+        "iso_week": 49,
+        "shift": 0,
+        "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+        "source": "round_robin",
+        "actor_id": null,
+        "previous_person_id": null
+      }
+    },
+    {
+      "id": "aa905bf5-36bd-47d3-9ba2-43823d8fed20",
+      "timestamp": "2026-11-30T22:32:21.815259310Z",
+      "event": {
+        "kind": "slot_assigned",
+        "group_id": "bath",
+        "slot_index": 0,
+        "iso_year": 2026,
+        "iso_week": 49,
+        "shift": 1,
+        "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+        "source": "round_robin",
+        "actor_id": null,
+        "previous_person_id": null
+      }
+    },
+    {
+      "id": "56595369-c724-4787-b741-1fa00bf8080c",
+      "timestamp": "2026-11-30T22:32:21.815261030Z",
+      "event": {
+        "kind": "slot_assigned",
+        "group_id": "bath",
+        "slot_index": 0,
+        "iso_year": 2026,
+        "iso_week": 50,
+        "shift": 0,
+        "person_id": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+        "source": "round_robin",
+        "actor_id": null,
+        "previous_person_id": null
+      }
+    },
+    {
+      "id": "ae37fed1-3099-4b75-948d-8648cc3e7e19",
+      "timestamp": "2026-11-30T22:32:21.815263Z",
+      "event": {
+        "kind": "slot_assigned",
+        "group_id": "bath",
+        "slot_index": 0,
+        "iso_year": 2026,
+        "iso_week": 50,
+        "shift": 1,
+        "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+        "source": "round_robin",
+        "actor_id": null,
+        "previous_person_id": null
+      }
+    },
+    {
+      "id": "ac705c2c-cab0-47c0-b549-bdfe5bea00eb",
+      "timestamp": "2026-11-30T22:32:21.815265350Z",
+      "event": {
+        "kind": "slot_assigned",
+        "group_id": "bath",
+        "slot_index": 0,
+        "iso_year": 2026,
+        "iso_week": 51,
+        "shift": 0,
+        "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+        "source": "round_robin",
+        "actor_id": null,
+        "previous_person_id": null
+      }
+    },
+    {
+      "id": "42cafb8b-8c69-4ebf-9658-f177167cd41f",
+      "timestamp": "2026-11-30T22:32:21.815267120Z",
+      "event": {
+        "kind": "slot_assigned",
+        "group_id": "bath",
+        "slot_index": 0,
+        "iso_year": 2026,
+        "iso_week": 51,
+        "shift": 1,
+        "person_id": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+        "source": "round_robin",
+        "actor_id": null,
+        "previous_person_id": null
+      }
+    },
+    {
+      "id": "521e5b26-e302-45f1-aa7d-33d38a71d025",
+      "timestamp": "2026-11-30T22:32:21.815268870Z",
+      "event": {
+        "kind": "slot_assigned",
+        "group_id": "bath",
+        "slot_index": 0,
+        "iso_year": 2026,
+        "iso_week": 52,
+        "shift": 0,
+        "person_id": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+        "source": "round_robin",
+        "actor_id": null,
+        "previous_person_id": null
+      }
+    },
+    {
+      "id": "2c311ac3-ec62-4720-a7d8-012d263707e1",
+      "timestamp": "2026-11-30T22:32:21.815270590Z",
+      "event": {
+        "kind": "slot_assigned",
+        "group_id": "bath",
+        "slot_index": 0,
+        "iso_year": 2026,
+        "iso_week": 52,
+        "shift": 1,
+        "person_id": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+        "source": "round_robin",
+        "actor_id": null,
+        "previous_person_id": null
+      }
+    },
+    {
+      "id": "bb1b2934-e5a1-4365-9a22-a62deea54c65",
+      "timestamp": "2026-11-30T22:32:21.815272070Z",
+      "event": {
+        "kind": "rotation_queue_set",
+        "group_id": "bath",
+        "queue": [
+          "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+          "5266e261-71c9-475d-9c6c-c682e2c96db8",
+          "6109704f-06f6-4a1d-b887-8c67365e5c22"
+        ]
+      }
+    }
+  ],
+  "next_id": 0,
+  "created_at": "2027-01-01T00:00:00Z",
+  "last_modified": "2026-11-30T22:32:21.815925144Z",
+  "schedule_fingerprint": "564366cb26990af1cd7c4a2cbfe19cb1b18d9c9c8ac8d78c43171901e6ccd573",
+  "weekly_plan_event_ids": {
+    "$tx-weekly-2027-12": [
+      2027,
+      12
+    ]
+  },
+  "weekly_plan_canonical": {
+    "2027-W12": "$tx-weekly-2027-12"
+  },
+  "weekly_plan_rendered": {
+    "2027-W12": "🧹 **Week 12 · 22 – 28 Mar 2027**\n✅ done · 🆘 give away · 🔄 swap · 🙋 take over\n\n**Kitchen**\n⬜ @alice:example.org\n\n**Bath**\n⬜ Mon–Wed: @bob:example.org\n⬜ Thu–Sun: @carol:example.org\n\n👀 **Next week** · 29 Mar – 4 Apr\nKitchen: @alice:example.org\nBath · Mon–Wed: @bob:example.org\nBath · Thu–Sun: @carol:example.org"
+  },
+  "reaction_dones": {},
+  "reminder_messages": {
+    "$tx-reminder-Final-40d22e3a-1a84-5a65-ace1-cf2dc3b509b5": {
+      "iso_year": 2027,
+      "iso_week": 12,
+      "note": "ends_today",
+      "turns": [
+        [
+          "bath",
+          0
+        ]
+      ],
+      "rendered": "⏰ Still open until Wednesday: @bob:example.org (Bath · Mon–Wed)\n✅ here or on [the plan](https://matrix.to/#/!house:example.org/$tx-weekly-2027-12?via=example.org) when done · 🆘 give away",
+      "sent_on": "2026-11-30"
+    }
+  },
+  "redacted_reactions": [],
+  "reaction_completion_times": {},
+  "processed_commands": [],
+  "greeted_users": [
+    "@alice:example.org",
+    "@carol:example.org",
+    "@admin:example.org",
+    "@bob:example.org"
+  ],
+  "pending_welcomes": {},
+  "help_boards": [],
+  "help_taps": [],
+  "early_swaps": {},
+  "help_requests": {},
+  "trade_taps": [],
+  "turn_menus": {},
+  "confirm_cards": {},
+  "private_chats": {},
+  "group_selectors": {},
+  "welcomes_migrated": false,
+  "shifts_rebalanced": false,
+  "nextcloud_calendars": {},
+  "told_holders": {
+    "bath:2027:12:0:0": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+    "bath:2027:12:1:0": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+    "bath:2027:13:0:0": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+    "bath:2027:13:1:0": "6109704f-06f6-4a1d-b887-8c67365e5c22",
+    "bath:2027:14:0:0": "5266e261-71c9-475d-9c6c-c682e2c96db8",
+    "kitchen:2027:12:0:0": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+    "kitchen:2027:13:0:0": "610fd3bb-47f9-4e99-a316-243dda21a7c4",
+    "kitchen:2027:14:0:0": "610fd3bb-47f9-4e99-a316-243dda21a7c4"
+  },
+  "notices_sent": 0
+}

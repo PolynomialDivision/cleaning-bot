@@ -35,6 +35,8 @@ use crate::{
     BotContext,
 };
 
+mod scheduled;
+
 const HOUSE: &str = "!house:example.org";
 /// Alice's private chat with the bot: encrypted, and the server says it is just the two.
 const CHAT: &str = "!alice-chat:example.org";
