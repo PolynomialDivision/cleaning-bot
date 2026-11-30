@@ -2846,3 +2846,110 @@ async fn a_welcome_due_while_the_homeserver_is_away_is_posted_once_it_is_back() 
     assert!(st.pending_welcomes.is_empty());
     assert_eq!(st.group_selectors[&welcome].user_id, CAROL);
 }
+
+// ── Private chats ───────────────────────────────────────────────────────────
+
+impl Bench {
+    /// The bot's state as an older image left it in `state.json`, with `private_chats` as it
+    /// writes them: read the way the bot reads it at the start.
+    async fn keeps_chats(&self, private_chats: Value) {
+        let mut st = serde_json::to_value(self.state().await).unwrap();
+        st["private_chats"] = private_chats;
+        let path = self._dir.path().join("state-before.json");
+        std::fs::write(&path, serde_json::to_vec(&st).unwrap()).unwrap();
+        *self.ctx.state.lock().await = State::load(&path).await.unwrap();
+    }
+
+    /// The private chats in the bot's state, as `state.json` has them.
+    async fn chats(&self) -> Value {
+        serde_json::to_value(self.state().await).unwrap()["private_chats"].clone()
+    }
+
+    /// How often the bot asked the server for `verb` on a path with `part`.
+    async fn asked(&self, verb: &str, part: &str) -> usize {
+        self.server
+            .requests_to(part)
+            .await
+            .iter()
+            .filter(|r| r.method.as_str() == verb)
+            .count()
+    }
+
+    /// No chat opened, nobody invited, no room left.
+    async fn opened_nothing(&self) {
+        assert_eq!(self.asked("POST", "/createRoom").await, 0, "no chat opened");
+        assert_eq!(self.asked("POST", "/invite").await, 0, "nobody invited");
+        assert_eq!(self.asked("POST", "/leave").await, 0, "no room left");
+    }
+}
+
+/// The private chats in a `state.json` as today's image writes it: the bot writes into them, opens
+/// none anew, leaves none and greets nobody again.
+#[tokio::test]
+async fn the_chats_from_before_the_update_are_written_into_none_is_opened_left_or_greeted_again() {
+    let b = cleaning_bot().await;
+    let chats = json!({ALICE: {"room_id": CHAT, "greeted": true}});
+    b.keeps_chats(chats.clone()).await;
+    b.sends().await;
+
+    // 📋 on the help board: the plan in her chat, nothing in the cleaning room
+    b.deliver(HOUSE, vec![reaction("$board-plan", ALICE, BOARD, "📋")])
+        .await;
+    let sent = b.sends().await;
+    assert_eq!(count(&sent, "alice-chat m.room.encrypted"), 1, "{sent:?}");
+    assert_eq!(count(&sent, "house say"), 0, "{sent:?}");
+    // 💬: she is there already ("Here I am"), in her chat
+    b.deliver(HOUSE, vec![reaction("$board-chat", ALICE, BOARD, "💬")])
+        .await;
+    let sent = b.sends().await;
+    assert_eq!(count(&sent, "alice-chat m.room.encrypted"), 1, "{sent:?}");
+    assert_eq!(count(&sent, "house say"), 0, "{sent:?}");
+    // a command in her chat: answered there
+    b.deliver(CHAT, vec![text("$private-next", ALICE, "!plan")])
+        .await;
+    assert_eq!(b.sends().await, ["alice-chat m.room.encrypted"]);
+    // her join coming again: no second greeting
+    b.deliver(CHAT, vec![joins("$joined-again", ALICE, Some("invite"))])
+        .await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    b.opened_nothing().await;
+    assert_eq!(b.chats().await, chats);
+}
+
+/// A chat the bot opened and its person has not joined yet (as today's image keeps it): greeted
+/// exactly once when they join.
+#[tokio::test]
+async fn a_chat_not_joined_yet_is_greeted_once_when_they_join() {
+    let b = cleaning_bot().await;
+    b.keeps_chats(json!({ALICE: {"room_id": CHAT, "greeted": false}}))
+        .await;
+    b.sends().await;
+
+    b.deliver(CHAT, vec![joins("$joined", ALICE, Some("invite"))])
+        .await;
+    // the hello and her groups, with their button
+    assert_eq!(
+        b.sends().await,
+        [
+            "alice-chat m.room.encrypted",
+            "alice-chat m.room.encrypted",
+            "alice-chat react 1\u{fe0f}\u{20e3}"
+        ]
+    );
+    assert_eq!(
+        b.chats().await,
+        json!({ALICE: {"room_id": CHAT, "greeted": true}})
+    );
+
+    // her join again, and after a restart: nothing
+    b.deliver(CHAT, vec![joins("$joined-again", ALICE, Some("invite"))])
+        .await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+    let mut b = b;
+    b.restart().await;
+    b.deliver(CHAT, vec![joins("$joined-later", ALICE, Some("leave"))])
+        .await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+    b.opened_nothing().await;
+}
