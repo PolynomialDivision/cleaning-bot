@@ -16,7 +16,7 @@ use tracing::{error, info, warn};
 use crate::{
     domain::{CleaningGroup, GroupId, PersonId},
     rhythm::Turn,
-    state::{add_weeks, current_iso_week, ReminderKind, ReminderMessage, ReminderNote},
+    state::{add_weeks, current_iso_week, ReminderKind, ReminderNote},
     view, BotContext,
 };
 
@@ -326,7 +326,12 @@ pub(crate) async fn tick(ctx: &BotContext, client: &Client) -> anyhow::Result<()
         };
         let txn = reminder_txn(&kind, &turns);
         let turn_ids = turns.iter().map(|(g, t)| (g.id.clone(), t.shift)).collect();
-        send_reminder(ctx, &room, note, (year, week), turn_ids, Some(txn)).await?;
+        // Kept as sent also while it waits for the homeserver: it goes out once it is back.
+        if send_reminder(ctx, &room, note, (year, week), turn_ids, Some(txn)).await?
+            == Reminder::Waits
+        {
+            warn!("The {kind:?} reminder waits for the homeserver");
+        }
         let mut state = ctx.state.lock().await;
         for (group, turn) in &turns {
             state.mark_reminder_sent(&group.id, turn.year, turn.week, turn.shift, kind.clone());
@@ -510,9 +515,33 @@ fn newest_plan(state: &crate::state::State, (year, week): (i32, u32)) -> Option<
 
 // ── Reminders ─────────────────────────────────────────────────────────────────
 
+/// What became of a reminder ([`send_reminder`]).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Reminder {
+    /// No open turn has anyone assigned: nothing to send.
+    Unneeded,
+    /// It is out, as this event.
+    Sent(OwnedEventId),
+    /// It waits for the homeserver and goes out once it is back (that day).
+    Waits,
+}
+
+#[cfg(test)]
+impl Reminder {
+    /// The event, if it is out.
+    pub(crate) fn event(self) -> Option<OwnedEventId> {
+        match self {
+            Reminder::Sent(event) => Some(event),
+            _ => None,
+        }
+    }
+}
+
 /// Send a reminder of `turns` (group, shift) in `week` (short, pinging only
 /// whoever is still open) and keep it to be updated as they finish
-/// (`refresh_reminders`). `None` when no open turn has anyone assigned.
+/// (`refresh_reminders`). Posted by the live messages (`tracked`) under `txn_id` (or a fresh
+/// one), with ✅ and 🆘: while the homeserver is away it waits, also across a restart, and
+/// goes out once it is back that day.
 pub(crate) async fn send_reminder(
     ctx: &BotContext,
     room: &Room,
@@ -520,51 +549,35 @@ pub(crate) async fn send_reminder(
     week: (i32, u32),
     turns: Vec<(crate::domain::GroupId, u8)>,
     txn_id: Option<String>,
-) -> anyhow::Result<Option<OwnedEventId>> {
+) -> anyhow::Result<Reminder> {
     let sent_on = crate::state::today();
-    let rendered = {
+    let due = {
         let state = ctx.state.lock().await;
-        let link = plan_permalink(ctx, &state, week);
-        reminder_text(&state, note, week, &turns, link.as_deref(), Some(sent_on))
+        reminder_text(&state, note, week, &turns, None, Some(sent_on)).is_some()
     };
-    let Some((text, mxids)) = rendered else {
-        return Ok(None);
-    };
+    if !due {
+        return Ok(Reminder::Unneeded);
+    }
     let key = match txn_id {
         Some(txn_id) => SendKey::stored(txn_id),
         None => SendKey::fresh(),
     };
-    let message = mention_message(ctx, &text, &mxids, room).await;
-    let event_id = mxbot_common::send::post(room, &message, &key)
-        .await
-        .map_err(|e| anyhow::anyhow!("send failed: {e}"))?;
-    {
-        let mut state = ctx.state.lock().await;
-        let now = current_iso_week();
-        let last_week = crate::state::add_weeks(now.0, now.1, -1);
-        state
-            .reminder_messages
-            .retain(|_, r| (r.iso_year, r.iso_week) >= last_week);
-        state.reminder_messages.insert(
-            event_id.to_string(),
-            ReminderMessage {
-                iso_year: week.0,
-                iso_week: week.1,
-                note,
-                turns,
-                rendered: text,
-                sent_on: Some(sent_on),
-            },
-        );
-        state.save(&ctx.state_path).await?;
+    let new = crate::tracked::NewReminder {
+        txn: key.txn_in(room.room_id()).to_string(),
+        week,
+        note,
+        turns,
+        sent_on,
+    };
+    let id = crate::tracked::new_reminder(&new);
+    let how = mxbot_common::live::Show::default().keyed(key);
+    if !crate::tracked::show(ctx, &id, room.room_id(), how).await? {
+        return Ok(Reminder::Waits);
     }
-    // Like on the plan: ✅ and 🆘 to tap (under keys of the reminder's: sent again after a
-    // crash, none twice). From now on it is edited as a live message (`tracked`).
-    let buttons =
-        mxbot_common::reaction::seed(room, &event_id, &REMINDER_BUTTONS, &key.part("buttons"))
-            .await;
-    crate::tracked::posted_by_the_bot(ctx, room.room_id(), &event_id, &message, buttons);
-    Ok(Some(event_id))
+    Ok(match crate::tracked::posted_event(ctx, &id) {
+        Some(event) => Reminder::Sent(event),
+        None => Reminder::Unneeded,
+    })
 }
 
 /// A link to the plan message of `week`: `None` before it is posted.

@@ -1160,8 +1160,12 @@ pub(crate) async fn cmd_remind(
     )
     .await;
     Ok(Some(format::content(match sent {
-        Ok(Some(_)) => "✅ Reminder sent.",
-        Ok(None) => "⚠️ Nobody is assigned to the open turns.\n👉 !plan assign",
+        Ok(crate::scheduler::Reminder::Sent(_)) => "✅ Reminder sent.",
+        Ok(crate::scheduler::Reminder::Unneeded) => {
+            "⚠️ Nobody is assigned to the open turns.\n👉 !plan assign"
+        }
+        // it goes out once the homeserver is back
+        Ok(crate::scheduler::Reminder::Waits) => "❌ Sending the reminder failed.",
         Err(e) => {
             tracing::warn!("!plan remind send failed: {e}");
             "❌ Sending the reminder failed."

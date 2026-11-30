@@ -17,8 +17,10 @@
 //! `Live` sends the posts of the plan (with its buttons; pinned once it is out, `posted`) and
 //! every edit, through its own outbox (`live-outbox.json` next to `state.json`): an edit due
 //! while the homeserver is away goes out once it is back, also after a restart, and an edit
-//! never overtakes the one before it. A reminder, a selector, a menu, a request, a question, an
-//! early swap's note and a photo's answer are posted by the bot itself, as before (they are
+//! never overtakes the one before it. A reminder is posted by `Live` too, under a name that says
+//! what it is about ([`NewReminder`], in the outbox row only); once it is out it is kept under its
+//! event as before and edited as `reminder:<event>`. A selector, a menu, a request, a question,
+//! an early swap's note and a photo's answer are posted by the bot itself, as before (they are
 //! known by their event, there is nothing to name them by before); their buttons go with
 //! `reaction::seed` and `live` is told what they show. An old menu that
 //! a newer one replaced says so in one last edit (kept in memory until it is out).
@@ -45,7 +47,7 @@ use tracing::warn;
 use crate::{
     reactions,
     scheduler::{self, PlanMessage},
-    state::{CardStatus, HelpStatus, State},
+    state::{CardStatus, HelpStatus, ReminderNote, State},
     BotContext,
 };
 
@@ -73,6 +75,26 @@ pub fn selector(event: &str) -> String {
 /// The live message of the turn menu `event`.
 pub fn menu(event: &str) -> String {
     format!("menu:{event}")
+}
+
+/// A reminder to post: what it is about, and the transaction it goes with (so that the same
+/// reminder asked for again is the same post). Its name says all of it, so that it can wait in
+/// the outbox across a restart without anything in `state.json`.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct NewReminder {
+    pub txn: String,
+    pub week: (i32, u32),
+    pub note: ReminderNote,
+    pub turns: Vec<(crate::domain::GroupId, u8)>,
+    pub sent_on: chrono::NaiveDate,
+}
+
+/// The live message of the reminder `new`, until it is out (then `reminder:<event>`).
+pub fn new_reminder(new: &NewReminder) -> String {
+    format!(
+        "reminder-new:{}",
+        serde_json::to_string(new).expect("a reminder serializes")
+    )
 }
 
 /// The live message of the swap request `event`.
@@ -123,6 +145,8 @@ pub struct Tracked {
     drafts: Arc<StdMutex<HashMap<(String, OwnedRoomId), Draft>>>,
     /// Menus a newer one replaced, until their last edit is out: id → room, event, buttons.
     retired: Arc<StdMutex<HashMap<String, Retired>>>,
+    /// Reminders that are out, until their sender asks for the event: id → event.
+    posts: Arc<StdMutex<HashMap<String, OwnedEventId>>>,
 }
 
 /// A menu a newer one replaced: where it is and the buttons it has.
@@ -218,6 +242,77 @@ impl Tracked {
         let view = View::new(crate::format::named(&text, &names)).buttons(&buttons);
         self.draft(id, room.room_id(), Draft::Text(text));
         Some(view)
+    }
+
+    /// The reminder `new` as it is posted: notifying who it names, with ✅ and 🆘. Not on
+    /// another day than the one it was asked for (a reminder that waited for the homeserver
+    /// past its day is not sent, as before).
+    async fn render_new_reminder(&self, id: &str, room: &Room, new: &NewReminder) -> Option<View> {
+        if new.sent_on != crate::state::today() {
+            return None;
+        }
+        let (text, mxids) = {
+            let state = self.ctx.state.lock().await;
+            let link = scheduler::plan_permalink(&self.ctx, &state, new.week);
+            scheduler::reminder_text(
+                &state,
+                new.note,
+                new.week,
+                &new.turns,
+                link.as_deref(),
+                Some(new.sent_on),
+            )?
+        };
+        let message = scheduler::mention_message(&self.ctx, &text, &mxids, room).await;
+        self.draft(id, room.room_id(), Draft::Text(text));
+        Some(View::new(message).buttons(&scheduler::REMINDER_BUTTONS))
+    }
+
+    /// The reminder `new` is out as `event`: kept under its event with what it shows (once,
+    /// also when told again), and the event noted for whoever asked for it.
+    async fn reminder_posted(&self, id: &str, room: &Room, new: NewReminder, event: &EventId) {
+        let text = match self.taken(id, room.room_id()) {
+            Some(Draft::Text(text)) => Some(text),
+            _ => {
+                let state = self.ctx.state.lock().await;
+                let link = scheduler::plan_permalink(&self.ctx, &state, new.week);
+                scheduler::reminder_text(
+                    &state,
+                    new.note,
+                    new.week,
+                    &new.turns,
+                    link.as_deref(),
+                    Some(new.sent_on),
+                )
+                .map(|(text, _)| text)
+            }
+        };
+        {
+            let mut state = self.ctx.state.lock().await;
+            let now = crate::state::current_iso_week();
+            let last_week = crate::state::add_weeks(now.0, now.1, -1);
+            state
+                .reminder_messages
+                .retain(|_, r| (r.iso_year, r.iso_week) >= last_week);
+            state
+                .reminder_messages
+                .entry(event.to_string())
+                .or_insert_with(|| crate::state::ReminderMessage {
+                    iso_year: new.week.0,
+                    iso_week: new.week.1,
+                    note: new.note,
+                    turns: new.turns,
+                    rendered: text.unwrap_or_default(),
+                    sent_on: Some(new.sent_on),
+                });
+            if let Err(e) = state.save(&self.ctx.state_path).await {
+                warn!("Failed to save a reminder: {e}");
+            }
+        }
+        self.posts
+            .lock()
+            .expect("posts")
+            .insert(id.to_owned(), event.to_owned());
     }
 
     /// A swap message showing `text` (`trades`): its pills labelled, notifying `notify` when
@@ -393,6 +488,10 @@ impl Source for Tracked {
             ("reminder", event) => self.render_reminder(id, &room, event).await,
             ("selector", event) => self.render_selector(id, &room, event).await,
             ("menu", event) => self.render_menu(id, &room, event).await,
+            ("reminder-new", new) if purpose == Purpose::Post => {
+                self.render_new_reminder(id, &room, &serde_json::from_str(new).ok()?)
+                    .await
+            }
             // posted by the bot itself (`trades`, `paper`), only edited here
             _ if purpose == Purpose::Post => None,
             ("request" | "question" | "early", event) => {
@@ -422,6 +521,13 @@ impl Source for Tracked {
             if let Err(e) = state.save(&self.ctx.state_path).await {
                 warn!("Failed to save a help board: {e}");
             }
+            return;
+        }
+        if let Some(("reminder-new", new)) = id.split_once(':') {
+            let (Ok(new), Some(room)) = (serde_json::from_str(new), self.ctx_room(room_id)) else {
+                return;
+            };
+            self.reminder_posted(id, &room, new, event).await;
             return;
         }
         if let Some(("plan", key)) = id.split_once(':') {
@@ -537,6 +643,7 @@ pub async fn open(
         client: client.clone(),
         drafts: Arc::default(),
         retired: Arc::default(),
+        posts: Arc::default(),
     };
     let live = Live::new(client.clone(), tracked, outbox);
     if ctx.live.set(live.clone()).is_err() {
@@ -703,6 +810,17 @@ pub async fn show(
         Some(live) => live.show_as(id, room, how).await,
         None => Ok(false),
     }
+}
+
+/// The event of the live message `id` that went out (a reminder), once.
+pub fn posted_event(ctx: &BotContext, id: &str) -> Option<OwnedEventId> {
+    ctx.live
+        .get()?
+        .source()
+        .posts
+        .lock()
+        .expect("posts")
+        .remove(id)
 }
 
 /// Tell the live messages what `event` in `room` shows and which buttons it has, after the

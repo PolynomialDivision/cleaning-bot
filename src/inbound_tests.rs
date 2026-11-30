@@ -2074,14 +2074,14 @@ async fn a_reminder_sent_again_after_a_crash_gets_its_buttons_once() {
             Some("reminder-test".to_owned()),
         )
     };
-    let first = send().await.unwrap().unwrap();
+    let first = send().await.unwrap().event().unwrap();
     let sent = b.sent().await;
     assert_eq!(
         buttons_of(&sent),
         ["✅", "🆘"].map(|key| format!("{first} {key}"))
     );
     let transactions = b.transactions().await;
-    let again = send().await.unwrap().unwrap();
+    let again = send().await.unwrap().event().unwrap();
     assert_eq!(again, first);
     assert_eq!(b.transactions().await, transactions);
 }
@@ -2670,6 +2670,7 @@ async fn a_reminder_is_posted_with_its_buttons_and_then_edited_in_place() {
     )
     .await
     .unwrap()
+    .event()
     .unwrap();
     assert_eq!(event.as_str(), "$tx-reminder-test");
     let sent = b.sent().await;
@@ -2764,4 +2765,58 @@ async fn a_welcome_and_a_selector_are_posted_with_their_numbers_and_replace_the_
     assert_ne!(carols[0], &welcome);
     assert!(!st.group_selectors[carols[0]].welcome);
     assert_eq!(buttons_of(&sent), [format!("{} 1️⃣", carols[0])]);
+}
+
+/// A reminder due while the homeserver is away: posted once it is back, also after a restart,
+/// under its transaction, with its buttons, kept under its event (before: the tick gave up and
+/// tried again 30 minutes later). One that waited past its day is not sent.
+#[tokio::test]
+async fn a_reminder_due_while_the_homeserver_is_away_is_posted_once_it_is_back() {
+    let mut b = cleaning_bot().await;
+    let (year, week) = state::current_iso_week();
+    let turns = vec![(b.group.id.clone(), 0)];
+    let away = b.away_for_messages().await;
+    let reminded = crate::scheduler::send_reminder(
+        &b.ctx,
+        &b.house(),
+        ReminderNote::StillOpen,
+        (year, week),
+        turns.clone(),
+        Some("reminder-test".to_owned()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reminded, crate::scheduler::Reminder::Waits);
+    b.sends().await;
+
+    b.restart().await;
+    away.set(false);
+    b.live_round().await;
+    b.live_round().await;
+    let sent = b.sent().await;
+    assert_eq!(posts_of(&sent).len(), 1, "{sent:?}");
+    assert_eq!(
+        buttons_of(&sent),
+        ["✅", "🆘"].map(|key| format!("$ev-reminder-test {key}"))
+    );
+    assert!(b
+        .state()
+        .await
+        .reminder_messages
+        .contains_key("$ev-reminder-test"));
+
+    // one asked for yesterday that waited: not sent
+    let yesterday = crate::tracked::NewReminder {
+        txn: "reminder-yesterday".into(),
+        week: (year, week),
+        note: ReminderNote::StillOpen,
+        turns,
+        sent_on: state::today() - chrono::Duration::days(1),
+    };
+    let id = crate::tracked::new_reminder(&yesterday);
+    let how = mxbot_common::live::Show::default();
+    crate::tracked::show(&b.ctx, &id, room(HOUSE), how)
+        .await
+        .unwrap();
+    assert!(posts_of(&b.sent().await).is_empty());
 }
