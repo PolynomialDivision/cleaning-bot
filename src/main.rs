@@ -405,7 +405,7 @@ async fn takes(ctx: &BotContext, event: &Event, kind: Kind) -> bool {
 /// handled before for the pipeline's ledger; the registers stay in `state.json` as they were.
 ///
 /// Taps missed while the bot was down or in a gap of the sync are read back from the messages
-/// that still wait for them (`reactions::awaited`), at the start and after each gap.
+/// that still wait for them (`tracked::taps_awaited`), at the start and after each gap.
 async fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
     let handled_before: Vec<OwnedEventId> = {
         let state = ctx.state.lock().await;
@@ -597,16 +597,7 @@ async fn on_reaction(ctx: &BotContext, event: Event, reaction: Reaction) {
     // repeated with the event it has.
     let key = SendKey::new("cleaning:tap", &event.event_id);
 
-    match paper::reaction(
-        &ctx,
-        room,
-        &sender,
-        &reacted_to,
-        &emoji_key,
-        &key.part("paper"),
-    )
-    .await
-    {
+    match paper::reaction(&ctx, room, &sender, &reacted_to, &emoji_key).await {
         Ok(true) => {
             onboarding::consume_tap(room, &event.event_id).await;
             return;

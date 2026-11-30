@@ -15,36 +15,26 @@
 //! restart: doesn't count. The bot's own redactions (it clears consumed
 //! taps, see `onboarding::consume_tap`) never get here.
 
-use chrono::NaiveDate;
 use mxbot_common::matrix_sdk::ruma::{OwnedEventId, RoomId};
 
 use crate::{
     onboarding,
-    state::{CardStatus, HelpStatus, MarkedDuty, ReactionDone, State},
+    state::{MarkedDuty, ReactionDone, State},
     BotContext,
 };
 
-/// The bot's messages in `room` whose reactions it still acts on (`today`, in `this_week`)
-/// and that are not live messages (those are `Live::tracked`, `tracked`): what the inbound
-/// pipeline reads back after a restart or a gap in the sync, one request each. In any room:
-/// photo proposals waiting for ✅ or ❌. In the cleaning room besides: plans of this week (and
-/// of last week while one of its turns is still open) that are not the week's plan any more,
-/// the requests, questions and early swaps a tap still changes. Settled ones are left out.
+/// The bot's messages in `room` whose reactions it still acts on (in `this_week`) and that are
+/// not live messages (those are `Live::tracked`, `tracked`): what the inbound pipeline reads
+/// back after a restart or a gap in the sync, one request each. In the cleaning room: plans of
+/// this week (and of last week while one of its turns is still open) that are not the week's
+/// plan any more.
 pub fn awaited(
     state: &State,
     cleaning_room: &RoomId,
     room: &RoomId,
-    today: NaiveDate,
     this_week: (i32, u32),
 ) -> Vec<OwnedEventId> {
     let mut ids: Vec<&str> = Vec::new();
-    ids.extend(
-        state
-            .paper_scans
-            .iter()
-            .filter(|(_, p)| p.room == room.as_str() && p.result.is_none())
-            .map(|(id, _)| id.as_str()),
-    );
     if room == cleaning_room {
         let live: std::collections::HashSet<&str> = state
             .weekly_plan_canonical
@@ -58,33 +48,6 @@ pub fn awaited(
                 .filter(|(id, week)| {
                     !live.contains(id.as_str()) && taps_count(state, **week, this_week)
                 })
-                .map(|(id, _)| id.as_str()),
-        );
-        ids.extend(
-            state
-                .help_requests
-                .iter()
-                .filter(|(_, r)| crate::trades::awaits_taps(state, r, today))
-                .map(|(id, _)| id.as_str()),
-        );
-        ids.extend(
-            state
-                .confirm_cards
-                .iter()
-                .filter(|(_, c)| {
-                    c.status == CardStatus::Asking
-                        && state
-                            .help_requests
-                            .get(&c.request_id)
-                            .is_some_and(|r| r.status == HelpStatus::Open)
-                })
-                .map(|(id, _)| id.as_str()),
-        );
-        ids.extend(
-            state
-                .early_swaps
-                .iter()
-                .filter(|(_, s)| crate::trades::undoable(state, &s.trade, today))
                 .map(|(id, _)| id.as_str()),
         );
     }

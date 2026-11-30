@@ -671,14 +671,16 @@ All of this lives in `src/web.rs` and `src/web/`.
   one that arrived without its room key when the key comes (up to an hour).
   `cleaning-bot --healthcheck` answers the container's health check.
 
-- **The weekly plan, the reminders, group selectors, turn menus and help boards are live
-  messages** (mxbot-common's `live`): edited in
+- **The weekly plan, the reminders, group selectors, turn menus, help boards, swap requests,
+  the questions about them, the notes of early swaps and the answers to photos of a sheet are
+  live messages** (mxbot-common's `live`): edited in
   place only when what they show changes, through their own outbox
   (`store/live-outbox.json`: which message in which room, never its text). An edit or a plan
   due while the homeserver is away goes out once it is back, also after a restart, and an
   edit never overtakes the one before it. What each message shows stays in `state.json`
   (`rendered`); at the start the bot reads it from there, so a restart edits nothing that has
-  not changed. The plan is pinned once it is out. A selector in a private chat is only edited
+  not changed (a photo's answer, which keeps no text, sends its one edit under a transaction of
+  its photo's). The plan is pinned once it is out. A selector in a private chat is only edited
   while the server says it is one. Buttons go with mxbot-common's `reaction` (`seed` under keys
   of the message's, so none twice; a tap taken away with `consume`).
 

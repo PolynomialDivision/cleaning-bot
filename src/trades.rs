@@ -28,6 +28,7 @@ use mxbot_common::matrix_sdk::{
 };
 use mxbot_common::{
     format::{Message, Notify},
+    live::View,
     reaction,
     send::SendKey,
 };
@@ -1083,30 +1084,74 @@ async fn content(ctx: &BotContext, room: &Room, text: &str, notify: &[String]) -
     format::addressed(text, &names, notify)
 }
 
-/// Edit `event_id` to `text`, notifying who of `notify` wasn't in `before`.
-async fn edit(
-    ctx: &BotContext,
-    room: &Room,
-    event_id: &str,
-    text: &str,
-    notify: &[String],
-    before: &[String],
-) -> bool {
-    let Ok(id) = event_id.parse::<OwnedEventId>() else {
-        return false;
-    };
-    let names = crate::names::labels(ctx, room, &format::extract_mxids(text)).await;
-    let edit = edit_message(&id, text, &names, notify, before);
-    match mxbot_common::send::post(room, &edit, &SendKey::fresh()).await {
-        Ok(_) => true,
-        Err(e) => {
-            tracing::warn!("Failed to update a swap message: {e}");
-            false
-        }
+/// What a swap message (a request, a question, an early swap's note) shows, as a live message
+/// (`tracked`): its text, whom it notifies, whom it notified when it was posted (an edit
+/// notifies only who is new) and its buttons.
+pub(crate) struct Swap {
+    pub text: String,
+    notify: Vec<String>,
+    before: Vec<String>,
+    buttons: &'static [&'static str],
+}
+
+/// A swap message as a live message's view, its pills labelled by `names`. An edit of it is
+/// what [`edit_message`] pins.
+pub(crate) fn view(swap: &Swap, names: &std::collections::HashMap<String, String>) -> View {
+    View::new(format::addressed(&swap.text, names, &swap.notify))
+        .buttons(swap.buttons)
+        .notify(Notify::only_new(user_ids(&swap.before)))
+}
+
+/// The buttons under a request: ↩️ alone under a notice of a turn taken over unasked, 🔄 ↩️
+/// under a swap, else 🙋 🔄 ↩️.
+fn request_buttons(req: &HelpRequest) -> &'static [&'static str] {
+    if req.unasked {
+        &[UNDO]
+    } else if req.swap_only {
+        &[SWAP, UNDO]
+    } else {
+        &[TAKE, SWAP, UNDO]
     }
 }
 
-/// The edit of a swap message `id` to `text`, notifying who of `notify` wasn't in `before`.
+/// What the request `event` shows now: whom it notifies, edits notify who it did not mention
+/// when it was posted.
+pub(crate) fn request_swap(state: &State, event: &str) -> Option<Swap> {
+    let req = state.help_requests.get(event)?;
+    let (text, notify) = request_text(state, req);
+    Some(Swap {
+        text,
+        notify,
+        before: req.mentioned.clone(),
+        buttons: request_buttons(req),
+    })
+}
+
+/// What the question `event` shows now (`today`): it notifies nobody.
+pub(crate) fn question_swap(state: &State, event: &str, today: NaiveDate) -> Option<Swap> {
+    let card = state.confirm_cards.get(event)?;
+    Some(Swap {
+        text: card_text(state, card, today),
+        notify: Vec::new(),
+        before: Vec::new(),
+        buttons: &["✅"],
+    })
+}
+
+/// What the note of the early swap `event` shows now: an edit notifies nobody.
+pub(crate) fn early_swap(state: &State, event: &str) -> Option<Swap> {
+    let swap = state.early_swaps.get(event)?;
+    Some(Swap {
+        text: early_text(state, swap),
+        notify: Vec::new(),
+        before: Vec::new(),
+        buttons: &[UNDO],
+    })
+}
+
+/// The edit of a swap message `id` to `text`, notifying who of `notify` wasn't in `before`:
+/// what `live` sends for [`view`].
+#[cfg(test)]
 fn edit_message(
     id: &EventId,
     text: &str,
@@ -1133,13 +1178,18 @@ async fn reply(room: &Room, to: &str, user: &str, text: &str, key: &SendKey) {
     }
 }
 
-async fn seed(room: &Room, event_id: &OwnedEventId, keys: &[&str], key: &SendKey) {
-    let sent = reaction::buttons(room, event_id, keys, key).await;
-    for (key, result) in keys.iter().zip(sent) {
-        if let Err(e) = result {
-            tracing::warn!("Failed to seed {key}: {e}");
-        }
-    }
+/// The buttons `keys` under `event_id`, which the bot posted showing `message` (under `key`, so
+/// that the same post again adds none), and `live` told what it shows.
+async fn seed(
+    ctx: &BotContext,
+    room: &Room,
+    event_id: &OwnedEventId,
+    message: &Message,
+    keys: &[&str],
+    key: &SendKey,
+) {
+    let buttons = reaction::seed(room, event_id, keys, key).await;
+    crate::tracked::posted_by_the_bot(ctx, room.room_id(), event_id, message, buttons);
 }
 
 async fn save(ctx: &BotContext, state: &mut State) -> bool {
@@ -1178,13 +1228,8 @@ pub async fn post_early_swap(
         record.rendered = early_text(&state, &record);
         (record.rendered.clone(), record.moved.clone(), record)
     };
-    let event_id = match mxbot_common::send::post(
-        room,
-        &content(ctx, room, &text, &notify).await,
-        key,
-    )
-    .await
-    {
+    let message = content(ctx, room, &text, &notify).await;
+    let event_id = match mxbot_common::send::post(room, &message, key).await {
         Ok(event_id) => event_id,
         Err(e) => {
             tracing::warn!("Failed to tell about an early swap: {e}");
@@ -1196,7 +1241,15 @@ pub async fn post_early_swap(
         state.early_swaps.insert(event_id.to_string(), record);
         save(ctx, &mut state).await;
     }
-    seed(room, &event_id, &[UNDO], &key.part("buttons")).await;
+    seed(
+        ctx,
+        room,
+        &event_id,
+        &message,
+        &[UNDO],
+        &key.part("buttons"),
+    )
+    .await;
 }
 
 /// Post a request for `req` in the cleaning room, under `key`.
@@ -1207,21 +1260,15 @@ pub async fn post_request(
     key: &SendKey,
 ) -> Option<OwnedEventId> {
     let (text, notify) = request_text(&*ctx.state.lock().await, &req);
-    let event_id = match mxbot_common::send::post(
-        room,
-        &content(ctx, room, &text, &notify).await,
-        key,
-    )
-    .await
-    {
+    let message = content(ctx, room, &text, &notify).await;
+    let event_id = match mxbot_common::send::post(room, &message, key).await {
         Ok(event_id) => event_id,
         Err(e) => {
             tracing::warn!("Failed to post a 🆘 request: {e}");
             return None;
         }
     };
-    let swap_only = req.swap_only;
-    let unasked = req.unasked;
+    let buttons = request_buttons(&req);
     req.rendered = text;
     req.mentioned = notify;
     {
@@ -1229,14 +1276,15 @@ pub async fn post_request(
         state.help_requests.insert(event_id.to_string(), req);
         save(ctx, &mut state).await;
     }
-    let buttons: &[&str] = if unasked {
-        &[UNDO]
-    } else if swap_only {
-        &[SWAP, UNDO]
-    } else {
-        &[TAKE, SWAP, UNDO]
-    };
-    seed(room, &event_id, buttons, &key.part("buttons")).await;
+    seed(
+        ctx,
+        room,
+        &event_id,
+        &message,
+        buttons,
+        &key.part("buttons"),
+    )
+    .await;
     Some(event_id)
 }
 
@@ -1430,7 +1478,8 @@ async fn offer(
         return;
     };
     let names = crate::names::labels(ctx, room, &format::extract_mxids(&card.rendered)).await;
-    let message = format::addressed(&card.rendered, &names, &[]).reply_to(&request_event);
+    let shows = format::addressed(&card.rendered, &names, &[]);
+    let message = shows.clone().reply_to(&request_event);
     let key = key.part("question");
     let event_id = match mxbot_common::send::post(room, &message, &key).await {
         Ok(event_id) => event_id,
@@ -1446,7 +1495,7 @@ async fn offer(
             return;
         }
     }
-    seed(room, &event_id, &["✅"], &key.part("buttons")).await;
+    seed(ctx, room, &event_id, &shows, &["✅"], &key.part("buttons")).await;
 }
 
 /// ✅ on question `card_id`: by the one asked, it goes through (if it still
@@ -1540,28 +1589,22 @@ async fn take_menu(ctx: &BotContext, room: &Room, sender: &UserId, plan_id: &str
     }
 }
 
-/// Bring the questions about `request_id` (all, without one) up to date.
+/// Bring the questions about `request_id` (all, without one) up to date: edited where what
+/// they show changed (`tracked`, which keeps `rendered` once the edit is out).
 pub(crate) async fn update_cards(ctx: &BotContext, room: &Room, request_id: Option<&str>) {
     let today = crate::state::today();
-    let stale: Vec<(String, String)> = {
+    let stale: Vec<String> = {
         let state = ctx.state.lock().await;
         state
             .confirm_cards
             .iter()
             .filter(|(_, c)| request_id.is_none_or(|r| c.request_id == r))
-            .map(|(id, c)| (id.clone(), card_text(&state, c, today), c))
-            .filter(|(_, text, c)| text != &c.rendered)
-            .map(|(id, text, _)| (id, text))
+            .filter(|(_, c)| card_text(&state, c, today) != c.rendered)
+            .map(|(id, _)| id.clone())
             .collect()
     };
-    for (id, text) in stale {
-        if edit(ctx, room, &id, &text, &[], &[]).await {
-            let mut state = ctx.state.lock().await;
-            if let Some(card) = state.confirm_cards.get_mut(&id) {
-                card.rendered = text;
-            }
-            save(ctx, &mut state).await;
-        }
+    for id in stale {
+        crate::tracked::update(ctx, &crate::tracked::question(&id), room.room_id()).await;
     }
 }
 
@@ -1755,27 +1798,18 @@ async fn on_request(
     }
 }
 
-/// Bring a request's message up to date, and the questions about it.
+/// Bring a request's message up to date (edited where what it shows changed, `tracked`), and
+/// the questions about it.
 pub(crate) async fn update_request(ctx: &BotContext, room: &Room, request_id: &str) {
-    let (text, notify, before) = {
+    let changed = {
         let state = ctx.state.lock().await;
         let Some(req) = state.help_requests.get(request_id) else {
             return;
         };
-        let (text, notify) = request_text(&state, req);
-        if text == req.rendered {
-            drop(state);
-            update_cards(ctx, room, Some(request_id)).await;
-            return;
-        }
-        (text, notify, req.mentioned.clone())
+        request_text(&state, req).0 != req.rendered
     };
-    if edit(ctx, room, request_id, &text, &notify, &before).await {
-        let mut state = ctx.state.lock().await;
-        if let Some(req) = state.help_requests.get_mut(request_id) {
-            req.rendered = text;
-        }
-        save(ctx, &mut state).await;
+    if changed {
+        crate::tracked::update(ctx, &crate::tracked::request(request_id), room.room_id()).await;
     }
     update_cards(ctx, room, Some(request_id)).await;
 }
@@ -1821,19 +1855,12 @@ async fn undo_early(
             return;
         }
     }
-    let text = early_text(&state, &swap);
     state.early_swaps.insert(notice_id.to_owned(), swap);
     if !save(ctx, &mut state).await {
         return;
     }
     drop(state);
-    if edit(ctx, room, notice_id, &text, &[], &[]).await {
-        let mut state = ctx.state.lock().await;
-        if let Some(swap) = state.early_swaps.get_mut(notice_id) {
-            swap.rendered = text;
-        }
-        save(ctx, &mut state).await;
-    }
+    crate::tracked::update(ctx, &crate::tracked::early(notice_id), room.room_id()).await;
     refresh_plan(ctx, room).await;
 }
 

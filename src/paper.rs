@@ -287,9 +287,36 @@ fn paper_message(text: &str) -> Message {
     Message::plain(text)
 }
 
-/// The edit of the preview `id` to its `result`: pings nobody.
+/// The edit of the preview `id` to its `result`: pings nobody. What `live` sends for
+/// [`result_view`].
+#[cfg(test)]
 fn paper_result(id: &OwnedEventId, result: &str) -> Message {
-    paper_message(&format!("📷 Cleaning sheet\n{result}")).edit(id, Notify::Everyone)
+    paper_message(&result_text(result)).edit(id, Notify::Everyone)
+}
+
+/// What a preview says once it has its `result`.
+fn result_text(result: &str) -> String {
+    format!("📷 Cleaning sheet\n{result}")
+}
+
+/// The buttons under a preview that waits: apply or cancel.
+const BUTTONS: [&str; 2] = ["✅", "❌"];
+
+/// What the answer `p` to a photo shows once it has its result, as a live message (`tracked`):
+/// plain text, pinging nobody, its buttons as they are. Its one edit goes under a transaction ID
+/// of its photo's, so that the same edit after a restart is the same event. `None` while it
+/// waits for ✅ or ❌ (the preview is not edited).
+pub(crate) fn result_view(p: &Proposal) -> Option<View> {
+    let result = p.result.as_deref()?;
+    Some(
+        View::new(paper_message(&result_text(result)))
+            .buttons(&BUTTONS)
+            .notify(Notify::Everyone)
+            .edit_key(SendKey::stored(format!(
+                "paper-{}-result",
+                hash(p.source_event.as_str())
+            ))),
+    )
 }
 fn hash(value: impl Serialize) -> String {
     hex::encode(Sha256::digest(
@@ -891,6 +918,7 @@ use mxbot_common::matrix_sdk::{
 };
 use mxbot_common::{
     format::{Message, Notify},
+    live::View,
     send::SendKey,
 };
 async fn authorized(ctx: &BotContext, room: &Room, user: &OwnedUserId) -> bool {
@@ -1054,22 +1082,31 @@ pub async fn image(
             }
         }
     };
-    // Stable transaction prevents duplicate previews after a crash between send/save.
-    let sent_id = mxbot_common::send::post(
-        room,
-        &paper_message(&text),
-        &SendKey::stored(paper_txn(event)),
-    )
-    .await?;
+    answer(ctx, room, event, &text, proposal).await
+}
+
+/// The answer `text` to the photo `event`, with its `proposal`: kept, and with ✅ and ❌ while it
+/// waits for one. A stable transaction prevents a duplicate preview (and its buttons) after a
+/// crash between send and save.
+pub(crate) async fn answer(
+    ctx: &BotContext,
+    room: &Room,
+    event: &OwnedEventId,
+    text: &str,
+    proposal: Proposal,
+) -> Result<()> {
+    let key = SendKey::stored(paper_txn(event));
+    let message = paper_message(text);
+    let sent_id = mxbot_common::send::post(room, &message, &key).await?;
     let pending = proposal.result.is_none();
     let mut state = ctx.state.lock().await;
     state.paper_scans.insert(sent_id.to_string(), proposal);
     state.save(&ctx.state_path).await?;
     drop(state);
     if pending {
-        for key in ["✅", "❌"] {
-            mxbot_common::reaction::react(room, &sent_id, key, &SendKey::fresh()).await?;
-        }
+        let buttons =
+            mxbot_common::reaction::seed(room, &sent_id, &BUTTONS, &key.part("buttons")).await;
+        crate::tracked::posted_by_the_bot(ctx, room.room_id(), &sent_id, &message, buttons);
     }
     Ok(())
 }
@@ -1079,7 +1116,6 @@ pub async fn reaction(
     user: &OwnedUserId,
     target: &str,
     key: &str,
-    tap: &SendKey,
 ) -> Result<bool> {
     let p = ctx.state.lock().await.paper_scans.get(target).cloned();
     let Some(mut p) = p else {
@@ -1111,9 +1147,8 @@ pub async fn reaction(
         state.paper_scans.insert(target.into(), p.clone());
         state.save(&ctx.state_path).await?;
     }
-    let id = OwnedEventId::try_from(target)?;
-    let content = paper_result(&id, &p.result.unwrap_or_default());
-    mxbot_common::send::post(room, &content, tap).await?;
+    // the preview says its result (`tracked`: once, not again for another tap)
+    crate::tracked::update(ctx, &crate::tracked::paper(target), room.room_id()).await;
     if let Some(main) = room.client().get_room(&ctx.room_id) {
         let (y, w) = crate::state::current_iso_week();
         crate::scheduler::refresh_pinned_plan(ctx, &main, y, w).await;

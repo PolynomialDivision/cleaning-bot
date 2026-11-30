@@ -1,21 +1,26 @@
 //! The bot's messages it keeps up to date by editing them, as live messages
 //! (`mxbot_common::live`): the weekly plan, the reminders, the group selectors, the turn menus,
-//! and the help boards (posted with their buttons, never edited).
+//! the help boards (posted with their buttons, never edited), the swap requests, the questions
+//! about them and the notes of early swaps (`trades`), and the answers to photos of a sheet
+//! (`paper`).
 //!
 //! Where each one is and what it shows stays in `state.json` as before: the plan by week
 //! (`weekly_plan_canonical`, its text in `weekly_plan_rendered`), the reminders by event
 //! (`reminder_messages`, their text in `rendered`), selectors and menus by event
-//! (`group_selectors`, `turn_menus`, with `rendered`), boards in `help_boards`. [`Tracked`] reads
-//! that for [`Live`]; the
-//! text a message shows is written back once it shows it (`Source::showing`), and whom a plan
-//! edit notifies is worked out from it as before (`scheduler::edit_mentions`).
+//! (`group_selectors`, `turn_menus`, with `rendered`), boards in `help_boards`, requests,
+//! questions and early swaps by event (`help_requests`, `confirm_cards`, `early_swaps`, with
+//! `rendered`), photo answers by event (`paper_scans`, which shows its `result` once there is
+//! one). [`Tracked`] reads that for [`Live`]; the text a message shows is written back once it
+//! shows it (`Source::showing`), and whom an edit notifies is worked out from it as before (a
+//! plan: `scheduler::edit_mentions`; a request: who it did not mention when it was posted).
 //!
 //! `Live` sends the posts of the plan (with its buttons; pinned once it is out, `posted`) and
 //! every edit, through its own outbox (`live-outbox.json` next to `state.json`): an edit due
 //! while the homeserver is away goes out once it is back, also after a restart, and an edit
-//! never overtakes the one before it. A reminder, a selector and a menu are posted by the bot
-//! itself, as before (they are known by their event, there is nothing to name them by before);
-//! their buttons go with `reaction::seed` and `live` is told what they show. An old menu that
+//! never overtakes the one before it. A reminder, a selector, a menu, a request, a question, an
+//! early swap's note and a photo's answer are posted by the bot itself, as before (they are
+//! known by their event, there is nothing to name them by before); their buttons go with
+//! `reaction::seed` and `live` is told what they show. An old menu that
 //! a newer one replaced says so in one last edit (kept in memory until it is out).
 //!
 //! At the start `Live` is told what each message shows ([`open`]): no edit goes out after a
@@ -40,7 +45,7 @@ use tracing::warn;
 use crate::{
     reactions,
     scheduler::{self, PlanMessage},
-    state::State,
+    state::{CardStatus, HelpStatus, State},
     BotContext,
 };
 
@@ -68,6 +73,26 @@ pub fn selector(event: &str) -> String {
 /// The live message of the turn menu `event`.
 pub fn menu(event: &str) -> String {
     format!("menu:{event}")
+}
+
+/// The live message of the swap request `event`.
+pub fn request(event: &str) -> String {
+    format!("request:{event}")
+}
+
+/// The live message of the question `event` ("take it over?", about a request).
+pub fn question(event: &str) -> String {
+    format!("question:{event}")
+}
+
+/// The live message of the note of the early swap `event`.
+pub fn early(event: &str) -> String {
+    format!("early:{event}")
+}
+
+/// The live message of the answer `event` to a photo of a sheet.
+pub fn paper(event: &str) -> String {
+    format!("paper:{event}")
 }
 
 /// The live message of a help board (posted anew each time, never edited).
@@ -195,6 +220,16 @@ impl Tracked {
         Some(view)
     }
 
+    /// A swap message showing `text` (`trades`): its pills labelled, notifying `notify` when
+    /// posted; an edit notifies who of them was not in `before`.
+    async fn render_swap(&self, id: &str, room: &Room, swap: crate::trades::Swap) -> View {
+        let names =
+            crate::names::labels(&self.ctx, room, &crate::format::extract_mxids(&swap.text)).await;
+        let view = crate::trades::view(&swap, &names);
+        self.draft(id, room.room_id(), Draft::Text(swap.text));
+        view
+    }
+
     /// `event` (the plan of `week`) shows `plan`: kept as the week's plan, unless it is
     /// already.
     async fn plan_shows(&self, week: (i32, u32), event: &EventId, plan: &PlanMessage) {
@@ -233,7 +268,8 @@ fn reminder_now(ctx: &BotContext, state: &State, event: &str) -> Option<String> 
 /// week, and of last week while one of its turns is still open.
 ///
 /// Besides: every group selector (a tap on any of them counts), the turn menus that are still
-/// live (`turn_menu::live`, `today`) and the help boards.
+/// live (`turn_menu::live`, `today`), the help boards, the requests, questions and early swaps
+/// a tap still changes, and the photo answers that wait for ✅ or ❌.
 pub(crate) fn shown_in(
     state: &State,
     house: &RoomId,
@@ -286,6 +322,42 @@ pub(crate) fn shown_in(
             shown.push(Shown::new(BOARD, house, &event).taps());
         }
     }
+    // requests, questions and early swaps (in the cleaning room) while a tap still changes them
+    let mut swaps = |id: String, event: &str, taps: bool| {
+        if let Ok(event) = OwnedEventId::try_from(event) {
+            let swap = Shown::new(id, house, &event);
+            shown.push(if taps { swap.taps() } else { swap });
+        }
+    };
+    for (event, r) in &state.help_requests {
+        let taps = crate::trades::awaits_taps(state, r, today);
+        swaps(request(event), event, taps);
+    }
+    for (event, c) in &state.confirm_cards {
+        let taps = c.status == CardStatus::Asking
+            && state
+                .help_requests
+                .get(&c.request_id)
+                .is_some_and(|r| r.status == HelpStatus::Open);
+        swaps(question(event), event, taps);
+    }
+    for (event, s) in &state.early_swaps {
+        let taps = crate::trades::undoable(state, &s.trade, today);
+        swaps(early(event), event, taps);
+    }
+    // photo answers (in any room) while they wait for ✅ or ❌
+    for (event, p) in &state.paper_scans {
+        if let (Ok(event), Ok(room)) = (
+            OwnedEventId::try_from(event.as_str()),
+            OwnedRoomId::try_from(p.room.as_str()),
+        ) {
+            let answer = Shown::new(paper(event.as_str()), &room, &event);
+            shown.push(match p.result {
+                None => answer.taps(),
+                Some(_) => answer,
+            });
+        }
+    }
     shown
 }
 
@@ -307,7 +379,7 @@ impl Source for Tracked {
         shown
     }
 
-    async fn render(&self, id: &str, room_id: &RoomId, _purpose: Purpose) -> Option<View> {
+    async fn render(&self, id: &str, room_id: &RoomId, purpose: Purpose) -> Option<View> {
         let room = self.ctx_room(room_id)?;
         if id == BOARD {
             let buttons = crate::help_board::BUTTONS.map(|(emoji, _)| emoji);
@@ -321,6 +393,24 @@ impl Source for Tracked {
             ("reminder", event) => self.render_reminder(id, &room, event).await,
             ("selector", event) => self.render_selector(id, &room, event).await,
             ("menu", event) => self.render_menu(id, &room, event).await,
+            // posted by the bot itself (`trades`, `paper`), only edited here
+            _ if purpose == Purpose::Post => None,
+            ("request" | "question" | "early", event) => {
+                let swap = {
+                    let state = self.ctx.state.lock().await;
+                    let today = crate::state::today();
+                    match id.split_once(':')?.0 {
+                        "request" => crate::trades::request_swap(&state, event)?,
+                        "question" => crate::trades::question_swap(&state, event, today)?,
+                        _ => crate::trades::early_swap(&state, event)?,
+                    }
+                };
+                Some(self.render_swap(id, &room, swap).await)
+            }
+            ("paper", event) => {
+                let state = self.ctx.state.lock().await;
+                crate::paper::result_view(state.paper_scans.get(event)?)
+            }
             _ => None,
         }
     }
@@ -388,6 +478,30 @@ impl Source for Tracked {
                 }
                 if let Err(e) = state.save(&self.ctx.state_path).await {
                     warn!("Failed to save an updated turn menu: {e}");
+                }
+            }
+            (Some((kind @ ("request" | "question" | "early"), _)), Draft::Text(text)) => {
+                let mut state = self.ctx.state.lock().await;
+                let rendered = match kind {
+                    "request" => state
+                        .help_requests
+                        .get_mut(event.as_str())
+                        .map(|r| &mut r.rendered),
+                    "question" => state
+                        .confirm_cards
+                        .get_mut(event.as_str())
+                        .map(|c| &mut c.rendered),
+                    _ => state
+                        .early_swaps
+                        .get_mut(event.as_str())
+                        .map(|s| &mut s.rendered),
+                };
+                match rendered {
+                    Some(rendered) if *rendered != text => *rendered = text,
+                    _ => return,
+                }
+                if let Err(e) = state.save(&self.ctx.state_path).await {
+                    warn!("Failed to save an updated swap message: {e}");
                 }
             }
             _ => {}
@@ -479,11 +593,30 @@ async fn know_shown(ctx: &BotContext, live: &Messages, client: &Client) {
             .iter()
             .filter_map(|(event, s)| shown(&s.room_id, event, &s.rendered))
             .collect();
-        let menus: Vec<_> = state
+        let mut menus: Vec<_> = state
             .turn_menus
             .iter()
             .filter_map(|(event, m)| shown(&m.room_id, event, &m.rendered))
             .collect();
+        // the swap messages are in the cleaning room, with their pills labelled as menus are
+        let swaps = state
+            .help_requests
+            .iter()
+            .map(|(event, r)| (event, &r.rendered))
+            .chain(
+                state
+                    .confirm_cards
+                    .iter()
+                    .map(|(event, c)| (event, &c.rendered)),
+            )
+            .chain(
+                state
+                    .early_swaps
+                    .iter()
+                    .map(|(event, s)| (event, &s.rendered)),
+            )
+            .filter_map(|(event, text)| shown("", event, text));
+        menus.extend(swaps);
         (selectors, menus)
     };
     for (room, event, text) in selectors {
@@ -543,7 +676,6 @@ pub async fn taps_awaited(ctx: &BotContext, room: &RoomId) -> Vec<OwnedEventId> 
         &state,
         &ctx.room_id,
         room,
-        crate::state::today(),
         crate::state::current_iso_week(),
     ));
     ids.sort();

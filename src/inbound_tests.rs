@@ -908,7 +908,7 @@ async fn only_messages_that_still_wait_for_taps_are_read_back() {
             .filter(|shown| shown.taps && shown.room == room(room_id))
             .map(|shown| shown.event.to_string())
             .chain(
-                crate::reactions::awaited(&st, room(HOUSE), room(room_id), today, (year, week))
+                crate::reactions::awaited(&st, room(HOUSE), room(room_id), (year, week))
                     .iter()
                     .map(ToString::to_string),
             )
@@ -2503,7 +2503,9 @@ async fn an_early_swap_is_posted_with_its_button_and_edited_in_place_when_swappe
 
 /// The answer to a photo of a sheet, as the image before left it (`paper_scans`, no result yet):
 /// Alice's ❌ edits it in place to say so, notifying nobody, its buttons not set again; someone
-/// else's tap does nothing. Another tap of hers, also after a restart, sends the same edit again.
+/// else's tap does nothing. Another tap of hers sends no edit (it shows that already; before, the
+/// same edit went again under the tap's transaction); after a restart, where what it shows is not
+/// known, the same edit goes again under the transaction of the first.
 #[tokio::test]
 async fn a_photo_answer_is_edited_in_place_by_its_senders_tap() {
     let mut b = cleaning_bot().await;
@@ -2551,18 +2553,97 @@ async fn a_photo_answer_is_edited_in_place_by_its_senders_tap() {
         Some("Cancelled · nothing changed")
     );
 
+    let transactions = b.transactions().await;
     b.deliver(HOUSE, vec![reaction("$yes", ALICE, "$preview", "✅")])
         .await;
-    assert_eq!(
-        edits_to(&b.sent().await, "$preview"),
-        std::slice::from_ref(&cancelled)
-    );
+    assert!(edits_to(&b.sent().await, "$preview").is_empty());
     b.restart().await;
     b.deliver(HOUSE, vec![reaction("$yes-2", ALICE, "$preview", "✅")])
         .await;
     assert_eq!(edits_to(&b.sent().await, "$preview"), [cancelled]);
+    assert_eq!(b.transactions().await, transactions);
     assert_eq!(
         b.state().await.paper_scans["$preview"].result.as_deref(),
         Some("Cancelled · nothing changed")
     );
+}
+
+/// The answer to a photo sent again after a crash (the same transaction): its buttons are not
+/// added again (before: ✅ and ❌ went with fresh transactions each time).
+#[tokio::test]
+async fn a_photo_answer_sent_again_after_a_crash_gets_its_buttons_once() {
+    let b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+    let proposal = crate::paper::Proposal {
+        document: "doc".into(),
+        page: 0,
+        user: ALICE.into(),
+        room: HOUSE.into(),
+        source_event: "$photo".into(),
+        changes: Vec::new(),
+        created: chrono::Utc::now(),
+        result: None,
+    };
+    let (house, photo) = (b.house(), eid("$photo"));
+    let answer = || {
+        crate::paper::answer(
+            &b.ctx,
+            &house,
+            &photo,
+            "📷 Cleaning sheet recognized",
+            proposal.clone(),
+        )
+    };
+    answer().await.unwrap();
+    let sent = b.sent().await;
+    let preview = b.state().await.paper_scans.keys().next().unwrap().clone();
+    assert_eq!(
+        buttons_of(&sent),
+        ["✅", "❌"].map(|key| format!("{preview} {key}"))
+    );
+    let transactions = b.transactions().await;
+    answer().await.unwrap();
+    assert_eq!(b.transactions().await, transactions);
+}
+
+/// Alice's ✅ on Bob's question while the homeserver restarts: the turn is hers, and the
+/// request and the question say so once the server is back, also when the bot restarted
+/// meanwhile (before: the edits were lost after their tries until something changed again).
+#[tokio::test]
+async fn a_request_edit_while_the_homeserver_is_away_goes_out_once_it_is_back() {
+    let mut b = cleaning_bot().await;
+    b.deliver(HOUSE, vec![reaction("$sos", BOB, PLAN, "🆘")])
+        .await;
+    let request = b.state().await.help_requests.keys().next().unwrap().clone();
+    b.deliver(HOUSE, vec![reaction("$take", ALICE, &request, "🙋")])
+        .await;
+    let card = b.state().await.confirm_cards.keys().next().unwrap().clone();
+    b.sends().await;
+    let away = b.away_for_messages().await;
+    b.deliver(HOUSE, vec![reaction("$yes", ALICE, &card, "✅")])
+        .await;
+    assert_eq!(b.holder_next_week().await, ALICE);
+    b.sends().await;
+
+    b.restart().await;
+    away.set(false);
+    b.live_round().await;
+    b.live_round().await;
+    let sent = b.sent().await;
+    let edits = edits_to(&sent, &request);
+    assert_eq!(edits.len(), 1, "{sent:?}");
+    assert!(
+        edits[0].0.starts_with("✅ Sorted! alice does Floor ·"),
+        "{edits:?}"
+    );
+    assert_eq!(
+        (edits[0].1.clone(), edits[0].2.clone()),
+        (mentions(&[BOB]), mentions(&[BOB]))
+    );
+    assert_eq!(edits_to(&sent, &card).len(), 1, "{sent:?}");
+    let st = b.state().await;
+    assert!(st.help_requests[&request]
+        .rendered
+        .starts_with("✅ **Sorted!**"));
+    assert!(st.confirm_cards[&card].rendered.starts_with("✅ Done."));
 }
