@@ -671,7 +671,15 @@ All of this lives in `src/web.rs` and `src/web/`.
   one that arrived without its room key when the key comes (up to an hour).
   `cleaning-bot --healthcheck` answers the container's health check.
 
-There is no transactional outbox: the bot does not promise exactly-once
+- **The weekly plan and the reminders are live messages** (mxbot-common's `live`): edited in
+  place only when what they show changes, through their own outbox
+  (`store/live-outbox.json`: which message in which room, never its text). An edit or a plan
+  due while the homeserver is away goes out once it is back, also after a restart, and an
+  edit never overtakes the one before it. What each message shows stays in `state.json`
+  (`rendered`); at the start the bot reads it from there, so a restart edits nothing that has
+  not changed. The plan is pinned once it is out.
+
+Other messages have no transactional outbox: the bot does not promise exactly-once
 delivery of every message.
 
 ## Upgrading
@@ -686,6 +694,7 @@ All new state fields have defaults, so an existing `state.json` loads as is:
   refresh after the start;
 - selectors without a room belong to the cleaning room;
 - bookkeeping for commands, redactions and welcomes starts empty;
+- `store/live-outbox.json` is new (the live messages' outbox); an older version ignores it;
 - the taps carried out before the inbound pipeline (`help_taps`, `trade_taps`) are read into its
   ledger at each start and no longer written; they stay in `state.json` as they were, for an
   older version;

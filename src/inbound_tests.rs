@@ -328,7 +328,11 @@ async fn cleaning_bot_with(first: impl FnOnce(InboundBuilder) -> InboundBuilder)
         directory: Default::default(),
         logins: Default::default(),
         acting: None,
+        live: Default::default(),
     };
+    crate::tracked::open(&ctx, &bot.client, fast_outbox(dir.path()))
+        .await
+        .unwrap();
     let inbound = first(crate::inbound(&bot, &ctx).await)
         .start()
         .await
@@ -344,6 +348,20 @@ async fn cleaning_bot_with(first: impl FnOnce(InboundBuilder) -> InboundBuilder)
         looked: StdMutex::new(0),
         _dir: dir,
     }
+}
+
+/// The live messages' outbox in `store`, one try a round and no pause (the tests' homeserver
+/// answers at once or is away).
+fn fast_outbox(
+    store: &std::path::Path,
+) -> mxbot_common::outbox::Outbox<mxbot_common::outbox::json::JsonStore> {
+    crate::tracked::outbox(store)
+        .unwrap()
+        .with_policy(mxbot_common::outbox::Policy {
+            retry: mxbot_common::send::Retry::default().attempts(1),
+            backoff: std::time::Duration::ZERO,
+            ..mxbot_common::outbox::Policy::default()
+        })
 }
 
 /// [`cleaning_bot`] whose ledger was made `hours` ago, stopped then: not started again.
@@ -406,9 +424,14 @@ impl Bench {
         .await;
     }
 
-    /// The process ends and starts again over the same store and ledger (the real clock).
+    /// The process ends and starts again over the same store and ledger (the real clock), and
+    /// the same outbox of the live messages.
     async fn restart(&mut self) {
         self.inbound.abort();
+        self.ctx.live = Default::default();
+        crate::tracked::open(&self.ctx, &self.bot.client, fast_outbox(self._dir.path()))
+            .await
+            .unwrap();
         self.inbound = crate::inbound(&self.bot, &self.ctx)
             .await
             .start()
@@ -1948,5 +1971,114 @@ async fn the_weekly_plan_is_posted_once_with_its_buttons_and_pinned() {
     crate::scheduler::tick(&b.ctx, &b.bot.client).await.unwrap();
     b.restart().await;
     crate::scheduler::tick(&b.ctx, &b.bot.client).await.unwrap();
+    assert_eq!(b.transactions().await, transactions);
+}
+
+impl Bench {
+    /// From now on message sends get 503 while `away` says so.
+    async fn away_for_messages(&self) -> mxbot_common::testing::Away {
+        let away = mxbot_common::testing::Away::default();
+        away.set(true);
+        wiremock::Mock::given(wiremock::matchers::path_regex(r"/send/m\.room\.message/"))
+            .respond_with(away.clone())
+            .with_priority(1)
+            .mount(self.server.server().server())
+            .await;
+        away
+    }
+
+    /// A round of the live messages' outbox (what `Live::run` does now and then).
+    async fn live_round(&self) {
+        self.ctx.live.get().unwrap().deliver().await.unwrap();
+    }
+}
+
+/// A ✅ while the homeserver restarts: counted, and the plan shows it once the server is back,
+/// also when the bot restarted meanwhile (before: the edit was lost after its tries).
+#[tokio::test]
+async fn a_tick_while_the_homeserver_is_away_shows_on_the_plan_once_it_is_back() {
+    let mut b = cleaning_bot().await;
+    b.plan_as_left().await;
+    b.sends().await;
+    let away = b.away_for_messages().await;
+    b.deliver(HOUSE, vec![reaction("$alice-done", ALICE, PLAN, "✅")])
+        .await;
+    assert!(b.done().await);
+    b.sends().await;
+
+    b.restart().await;
+    away.set(false);
+    b.live_round().await;
+    b.live_round().await;
+    let sent = b.sent().await;
+    let edits: Vec<String> = sent
+        .iter()
+        .filter(|s| s.rel_type() == Some("m.replace"))
+        .map(|s| s.relates_to().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(
+        edits,
+        [REMINDER, PLAN],
+        "{:?}",
+        sent.iter().map(describe).collect::<Vec<_>>()
+    );
+    let (year, week) = state::current_iso_week();
+    let st = b.state().await;
+    assert!(st.weekly_plan_rendered[&format!("{year}-W{week:02}")].contains("✨ All done"));
+    assert!(st.reminder_messages[REMINDER]
+        .rendered
+        .starts_with("✨ All done"));
+}
+
+/// An edit that waited for the homeserver while what the message is to show went back to what
+/// it shows: after a restart nothing goes out (the bot told `live` what each message shows).
+#[tokio::test]
+async fn after_a_restart_a_waiting_edit_back_to_what_the_message_shows_is_not_sent() {
+    let mut b = cleaning_bot().await;
+    b.plan_as_left().await;
+    b.sends().await;
+    let away = b.away_for_messages().await;
+    b.deliver(HOUSE, vec![reaction("$alice-done", ALICE, PLAN, "✅")])
+        .await;
+    b.deliver(HOUSE, vec![redaction("$undo", ALICE, "$alice-done", false)])
+        .await;
+    assert!(!b.done().await);
+    b.sends().await;
+
+    b.restart().await;
+    away.set(false);
+    b.live_round().await;
+    b.live_round().await;
+    let sent = b.sends().await;
+    assert_eq!(sent, Vec::<String>::new());
+}
+
+/// A reminder sent again after a crash (the same transaction): its buttons are not added again.
+#[tokio::test]
+async fn a_reminder_sent_again_after_a_crash_gets_its_buttons_once() {
+    let b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+    let (year, week) = state::current_iso_week();
+    let turns = vec![(b.group.id.clone(), 0)];
+    let house = b.house();
+    let send = || {
+        crate::scheduler::send_reminder(
+            &b.ctx,
+            &house,
+            ReminderNote::StillOpen,
+            (year, week),
+            turns.clone(),
+            Some("reminder-test".to_owned()),
+        )
+    };
+    let first = send().await.unwrap().unwrap();
+    let sent = b.sent().await;
+    assert_eq!(
+        buttons_of(&sent),
+        ["✅", "🆘"].map(|key| format!("{first} {key}"))
+    );
+    let transactions = b.transactions().await;
+    let again = send().await.unwrap().unwrap();
+    assert_eq!(again, first);
     assert_eq!(b.transactions().await, transactions);
 }

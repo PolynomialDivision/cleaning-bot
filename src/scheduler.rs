@@ -48,24 +48,14 @@ fn reminder_txn(kind: &ReminderKind, turns: &[(CleaningGroup, Turn)]) -> String 
 }
 
 /// The buttons under the plan: ✅ done, 🆘 can't make it, 🙋 take one over.
-const PLAN_BUTTONS: [&str; 4] = [
+pub(crate) const PLAN_BUTTONS: [&str; 4] = [
     "✅",
     crate::trades::ASK,
     crate::trades::SWAP,
     crate::trades::TAKE,
 ];
 /// The buttons under a reminder: ✅ done, 🆘 can't make it.
-const REMINDER_BUTTONS: [&str; 2] = ["✅", crate::trades::ASK];
-
-/// Put `keys` under `event_id` as reactions to tap.
-async fn seed_buttons(room: &Room, event_id: &OwnedEventId, keys: &[&str]) {
-    let sent = mxbot_common::reaction::buttons(room, event_id, keys, &SendKey::fresh()).await;
-    for (key, result) in keys.iter().zip(sent) {
-        if let Err(e) = result {
-            warn!("Failed to seed {key} under {event_id}: {e}");
-        }
-    }
-}
+pub(crate) const REMINDER_BUTTONS: [&str; 2] = ["✅", crate::trades::ASK];
 
 pub async fn run(ctx: BotContext, client: Client, alive: Alive) {
     info!("Scheduler started");
@@ -133,43 +123,17 @@ pub(crate) async fn refresh_pinned_plan(ctx: &BotContext, room: &Room, year: i32
 /// (`notices`).
 async fn edit_plan(ctx: &BotContext, room: &Room, year: i32, week: u32) {
     let week_key = format!("{year}-W{week:02}");
-    let (canonical_eid, plan, already_mentioned) = {
+    {
         let state = ctx.state.lock().await;
-        let eid_str = match state.weekly_plan_canonical.get(&week_key) {
-            Some(e) => e.clone(),
-            None => return,
-        };
-        let eid = match eid_str.parse::<OwnedEventId>() {
-            Ok(e) => e,
-            Err(_) => return,
-        };
-        let plan = render_weekly_plan(&state, year, week, &plan_groups(&state, year, week));
-        let previous = state.weekly_plan_rendered.get(&week_key);
-        if previous == Some(&plan.text) {
+        if !state.weekly_plan_canonical.contains_key(&week_key) {
             return;
         }
-        let mentioned = edit_mentions(
-            &state,
-            previous.map(String::as_str),
-            &plan.shown,
-            crate::state::today(),
-        );
-        (eid, plan, mentioned)
-    };
-
-    let edit = mention_message(ctx, &plan.text, &plan.mxids, room)
-        .await
-        .edit(&canonical_eid, already_mentioned);
-    match mxbot_common::send::post(room, &edit, &SendKey::fresh()).await {
-        Ok(_) => {
-            if let Err(e) =
-                register_weekly_plan_message(ctx, year, week, &plan, &canonical_eid).await
-            {
-                warn!("Failed to persist refreshed plan record for {week_key}: {e}");
-            }
+        let plan = render_weekly_plan(&state, year, week, &plan_groups(&state, year, week));
+        if state.weekly_plan_rendered.get(&week_key) == Some(&plan.text) {
+            return;
         }
-        Err(e) => warn!("Failed to refresh pinned plan: {e}"),
     }
+    crate::tracked::update(ctx, &crate::tracked::plan(year, week), room.room_id()).await;
 }
 
 /// The groups in the plan of `year`/`week`.
@@ -204,7 +168,7 @@ fn previous_mentions(text: &str) -> BTreeSet<OwnedUserId> {
 /// text mentioned, and whoever a change notice is still to tell about a
 /// slot the plan shows (`notices::notice_pending`). [`Notify::Everyone`] for a plan the bot
 /// has no earlier text of.
-fn edit_mentions(
+pub(crate) fn edit_mentions(
     state: &crate::state::State,
     previous: Option<&str>,
     shown: &[ShownSlot],
@@ -234,7 +198,7 @@ fn edit_mentions(
 /// message beforehand. This only updates bookkeeping. Shared by the
 /// first-ever post of a week's plan, `refresh_pinned_plan`, `!plan
 /// announce`, and startup reconciliation.
-async fn register_weekly_plan_message(
+pub(crate) async fn register_weekly_plan_message(
     ctx: &BotContext,
     year: i32,
     week: u32,
@@ -317,31 +281,26 @@ pub(crate) async fn tick(ctx: &BotContext, client: &Client) -> anyhow::Result<()
     // ── Weekly plan: every turn of the week and next week's, posted and pinned once
     let plan = {
         let state = ctx.state.lock().await;
-        (plan_has_turns(&state, year, week)
+        plan_has_turns(&state, year, week)
             && weekly_plan_due(
                 &state,
                 year,
                 week,
                 local_weekday,
                 ctx.config.schedule.reminder_weekday,
-            ))
-        .then(|| render_weekly_plan(&state, year, week, &plan_groups(&state, year, week)))
+            )
     };
-    if let Some(plan) = plan {
-        let txn = plan_txn(year, week);
-        let plan_eid = mxbot_common::send::post(
-            &room,
-            &mention_message(ctx, &plan.text, &plan.mxids, &room).await,
-            &SendKey::stored(txn),
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("send failed: {e}"))?;
-        register_weekly_plan_message(ctx, year, week, &plan, &plan_eid).await?;
-        info!("Sent consolidated weekly plan for week {week}/{year}");
-
-        // The buttons, then the pin.
-        seed_buttons(&room, &plan_eid, &PLAN_BUTTONS).await;
-        pin_weekly_plan(ctx, &room, Some(&plan_eid)).await;
+    if plan {
+        // Posted with its buttons, kept and pinned once it is out (`tracked`); while the
+        // homeserver is away it waits, also across a restart, and goes out once.
+        let how = mxbot_common::live::Show::default().keyed(SendKey::stored(plan_txn(year, week)));
+        match crate::tracked::show(ctx, &crate::tracked::plan(year, week), room.room_id(), how)
+            .await
+        {
+            Ok(true) => info!("Sent consolidated weekly plan for week {week}/{year}"),
+            Ok(false) => warn!("The weekly plan for week {week}/{year} waits for the homeserver"),
+            Err(e) => warn!("The weekly plan for week {week}/{year}: {e:#}"),
+        }
     } else {
         // A change to next week's turns shows in this week's plan.
         edit_plan(ctx, &room, year, week).await;
@@ -462,35 +421,19 @@ pub(crate) async fn announce_weekly_plan(
     year: i32,
     week: u32,
 ) -> anyhow::Result<Option<OwnedEventId>> {
-    // ── Phase 1: build message (brief lock) ───────────────────────────────────
-    let plan = {
-        let state = ctx.state.lock().await;
-        if !plan_has_turns(&state, year, week) {
-            return Ok(None);
-        }
-        render_weekly_plan(&state, year, week, &plan_groups(&state, year, week))
-    };
-
-    // ── Phase 2: send message (no lock held) ─────────────────────────────────
-    let new_eid = mxbot_common::send::post(
-        room,
-        &mention_message(ctx, &plan.text, &plan.mxids, room).await,
-        &SendKey::fresh(),
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("announce send failed: {e}"))?;
-
-    // ── Phase 3: update state (brief lock, via shared bookkeeping helper) ─────
-    // (Removes ALL stale `weekly_plan_event_ids` entries for this week so old
-    // reactions stop working, registers the new event as canonical, snapshots
-    // its rendered text, and marks the initial reminder sent.)
-    register_weekly_plan_message(ctx, year, week, &plan, &new_eid).await?;
-
-    // ── Phase 4: react + pin (no lock held) ──────────────────────────────────
-    seed_buttons(room, &new_eid, &PLAN_BUTTONS).await;
-    pin_weekly_plan(ctx, room, Some(&new_eid)).await;
-
-    Ok(Some(new_eid))
+    if !plan_has_turns(&*ctx.state.lock().await, year, week) {
+        return Ok(None);
+    }
+    // Posted anew (the old one stays where it is), kept and pinned once it is out (`tracked`).
+    let how = mxbot_common::live::Show::anew(false);
+    if !crate::tracked::show(ctx, &crate::tracked::plan(year, week), room.room_id(), how).await? {
+        anyhow::bail!("announce send failed: the homeserver has not taken it yet");
+    }
+    let state = ctx.state.lock().await;
+    Ok(state
+        .weekly_plan_canonical
+        .get(&format!("{year}-W{week:02}"))
+        .and_then(|id| id.parse().ok()))
 }
 
 // ── Room pin management ───────────────────────────────────────────────────────
@@ -591,10 +534,10 @@ pub(crate) async fn send_reminder(
         Some(txn_id) => SendKey::stored(txn_id),
         None => SendKey::fresh(),
     };
-    let event_id =
-        mxbot_common::send::post(room, &mention_message(ctx, &text, &mxids, room).await, &key)
-            .await
-            .map_err(|e| anyhow::anyhow!("send failed: {e}"))?;
+    let message = mention_message(ctx, &text, &mxids, room).await;
+    let event_id = mxbot_common::send::post(room, &message, &key)
+        .await
+        .map_err(|e| anyhow::anyhow!("send failed: {e}"))?;
     {
         let mut state = ctx.state.lock().await;
         let now = current_iso_week();
@@ -615,13 +558,17 @@ pub(crate) async fn send_reminder(
         );
         state.save(&ctx.state_path).await?;
     }
-    // Like on the plan: ✅ and 🆘 to tap.
-    seed_buttons(room, &event_id, &REMINDER_BUTTONS).await;
+    // Like on the plan: ✅ and 🆘 to tap (under keys of the reminder's: sent again after a
+    // crash, none twice). From now on it is edited as a live message (`tracked`).
+    let buttons =
+        mxbot_common::reaction::seed(room, &event_id, &REMINDER_BUTTONS, &key.part("buttons"))
+            .await;
+    crate::tracked::posted_by_the_bot(ctx, room.room_id(), &event_id, &message, buttons);
     Ok(Some(event_id))
 }
 
 /// A link to the plan message of `week`: `None` before it is posted.
-fn plan_permalink(
+pub(crate) fn plan_permalink(
     ctx: &BotContext,
     state: &crate::state::State,
     (year, week): (i32, u32),
@@ -678,7 +625,7 @@ pub(crate) fn permalink(room_id: &str, event_id: &str, via: Option<&str>) -> Str
 /// Bring the reminders of `week` up to date: who is done, who is still
 /// open. The edits notify nobody.
 async fn refresh_reminders(ctx: &BotContext, room: &Room, year: i32, week: u32) {
-    let stale: Vec<(String, String)> = {
+    let stale: Vec<String> = {
         let state = ctx.state.lock().await;
         state
             .reminder_messages
@@ -694,29 +641,12 @@ async fn refresh_reminders(ctx: &BotContext, room: &Room, year: i32, week: u32) 
                     link.as_deref(),
                     r.sent_on,
                 )?;
-                (text != r.rendered).then(|| (id.clone(), text))
+                (text != r.rendered).then(|| id.clone())
             })
             .collect()
     };
-    for (id, text) in stale {
-        let Ok(event_id) = id.parse::<OwnedEventId>() else {
-            continue;
-        };
-        let edit = mention_message(ctx, &text, &[], room)
-            .await
-            .edit(&event_id, Notify::Nobody);
-        match mxbot_common::send::post(room, &edit, &SendKey::fresh()).await {
-            Ok(_) => {
-                let mut state = ctx.state.lock().await;
-                if let Some(r) = state.reminder_messages.get_mut(&id) {
-                    r.rendered = text;
-                }
-                if let Err(e) = state.save(&ctx.state_path).await {
-                    warn!("Failed to save an updated reminder: {e}");
-                }
-            }
-            Err(e) => warn!("Failed to update a reminder: {e}"),
-        }
+    for id in stale {
+        crate::tracked::update(ctx, &crate::tracked::reminder(&id), room.room_id()).await;
     }
 }
 
@@ -838,107 +768,15 @@ fn ends_title(end: chrono::NaiveDate, sent_on: Option<chrono::NaiveDate>) -> Str
 
 // ── Startup reconciliation ──────────────────────────────────────────────────
 
-/// What startup reconciliation should do about the current week's plan
-/// message. Deciding this is kept pure/synchronous (no Matrix I/O, no
-/// `weekly_plan_rendered` cache) so it can be unit tested directly:
-/// `reconcile_on_startup` is the thin async wrapper that fetches the actual
-/// live Matrix content via `room.event()` and then carries out whichever
-/// action this returns.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum PlanReconcileAction {
-    /// No plan is tracked for this week yet. Nothing to check.
-    NoPlanTracked,
-    /// The tracked message is gone and nothing is due this week (any more):
-    /// no need to bring it back.
-    NothingDue,
-    /// The tracked message exists and its live content already matches
-    /// persisted state.
-    AlreadyConsistent,
-    /// The tracked message exists but its live content differs from what
-    /// state says it should be: edit it in place.
-    NeedsEdit { event_id: OwnedEventId },
-    /// The tracked message is missing, redacted, or otherwise inaccessible:
-    /// send a replacement and re-register its event id.
-    NeedsRecreate,
-}
-
-/// Pure decision step: given persisted state and the *actual current
-/// content Matrix is showing* for the tracked event, decide what (if
-/// anything) needs to happen to bring the message back in line with state.
+/// Startup self-healing for the current week's pinned plan message: what the server shows
+/// for it (its newest edit) is compared with what persisted state says it should show, and
+/// it is edited in place where it differs (`Live::reconcile_where`). Gone (redacted, not
+/// found) while the week still has turns: posted anew, with its buttons, and pinned. State is
+/// authoritative throughout: the server is only read to check the message. A message that
+/// could not be read is left as it is.
 ///
-/// `expected_effective_body` and `actual_body` must both be the final,
-/// display-name-resolved message body (i.e. `RoomMessageEventContent::body()`
-/// after `mentionify_with_names`, and (for `actual_body`) after resolving
-/// any bundled Matrix edit) so the comparison isn't fooled by formatting.
-/// Deliberately does **not** consult `weekly_plan_rendered`: that field is
-/// only a same-process cache for `refresh_pinned_plan`'s fast path, and must
-/// never substitute for actually checking what Matrix currently shows here,
-/// otherwise a message edited/changed out from under the bot (or a state
-/// restore that leaves the cache correct but reality wrong) would go
-/// undetected.
-pub(crate) fn decide_plan_reconcile_action(
-    state: &crate::state::State,
-    year: i32,
-    week: u32,
-    expected_effective_body: &str,
-    actual_body: Option<&str>,
-) -> PlanReconcileAction {
-    let week_key = format!("{year}-W{week:02}");
-    let Some(event_id) = state
-        .weekly_plan_canonical
-        .get(&week_key)
-        .and_then(|s| s.parse::<OwnedEventId>().ok())
-    else {
-        return PlanReconcileAction::NoPlanTracked;
-    };
-    let any_due = plan_has_turns(state, year, week);
-
-    // A plan whose groups were all disabled since is still edited, to say
-    // there's nothing to clean. It mustn't keep showing old duties.
-    match actual_body {
-        None if !any_due => PlanReconcileAction::NothingDue,
-        None => PlanReconcileAction::NeedsRecreate,
-        Some(actual) if actual == expected_effective_body => PlanReconcileAction::AlreadyConsistent,
-        Some(_) => PlanReconcileAction::NeedsEdit { event_id },
-    }
-}
-
-/// Extract the *effective* current body of a fetched plan message: the
-/// bundled `m.replace` edit's new content if the homeserver bundled one in
-/// `unsigned` (the standard aggregation format for event replacements,
-/// see the Matrix spec's "Event replacements" section), otherwise the
-/// event's own body. `None` when there's no usable body at all, which also
-/// covers a redacted event (redaction empties `content`) without needing a
-/// separate check.
-fn effective_plan_body(evt: &matrix_sdk::deserialized_responses::TimelineEvent) -> Option<String> {
-    use matrix_sdk::ruma::events::room::message::OriginalSyncRoomMessageEvent;
-    use mxbot_common::dispatch::{read_message, Read};
-    let message: OriginalSyncRoomMessageEvent = evt.kind.raw().deserialize_as_unchecked().ok()?;
-    if let Some(edit) = message.unsigned.relations.replace {
-        if let Some(Read::Edit(edit)) = read_message(edit.content) {
-            return Some(edit.body);
-        }
-    }
-    match read_message(message.content)? {
-        // the body as sent, every line of it
-        Read::Said(said) => Some(said.raw_body().to_owned()),
-        Read::Edit(_) => None,
-    }
-}
-
-/// Startup self-healing for the current week's pinned plan message: fetch
-/// what Matrix is *actually, currently* showing for the tracked event
-/// (resolving any edit) and compare it against what persisted state says it
-/// should be, repairing on any mismatch (stale/edited-elsewhere → edit in
-/// place; missing/redacted → recreate and re-pin). Persisted `State` is
-/// authoritative throughout: Matrix is only ever read to check the live
-/// message, never to reconstruct state.
-///
-/// Intended to be called once, after the initial sync completes and before
-/// the scheduler loop starts ticking, so this can never race a concurrent
-/// `refresh_pinned_plan`/`announce_weekly_plan`/tick call for the same week.
-/// A failure here (missing room, network error, ...) is logged and does not
-/// prevent the bot from starting.
+/// Called once, after the initial sync completes and before the scheduler loop starts
+/// ticking. A failure here is logged and does not prevent the bot from starting.
 pub async fn reconcile_on_startup(ctx: &BotContext, client: &Client) {
     let _operation = ctx.operations.lock().await;
     let Some(room) = client.get_room(&ctx.room_id) else {
@@ -950,128 +788,46 @@ pub async fn reconcile_on_startup(ctx: &BotContext, client: &Client) {
     };
     let (year, week) = current_iso_week();
     let week_key = format!("{year}-W{week:02}");
-    info!("Reconcile: checking weekly plan for {week_key} against persisted state");
-
-    // Cheap pure pre-check (dummy body args, only NoPlanTracked is
-    // inspected here) so a week without a plan never costs a Matrix
-    // round-trip.
-    let stored_eid: Option<OwnedEventId> = {
+    let (tracked, due) = {
         let state = ctx.state.lock().await;
-        match decide_plan_reconcile_action(&state, year, week, "", None) {
-            PlanReconcileAction::NoPlanTracked => {
-                info!("Reconcile: no weekly plan tracked for {week_key}, nothing to check");
-                None
-            }
-            _ => state
-                .weekly_plan_canonical
-                .get(&week_key)
-                .and_then(|s| s.parse().ok()),
-        }
-    };
-    let Some(stored_eid) = stored_eid else {
-        return;
-    };
-
-    // What state says the message should show, with member names resolved
-    // exactly the way a real send/edit would resolve them: computed once
-    // and reused both for the comparison below and (if a repair turns out
-    // to be needed) as the content actually sent, so the two can never
-    // disagree with each other.
-    let plan = {
-        let state = ctx.state.lock().await;
-        render_weekly_plan(&state, year, week, &plan_groups(&state, year, week))
-    };
-    let expected_content = mention_message(ctx, &plan.text, &plan.mxids, &room).await;
-    let expected_effective_body = expected_content.render(None).body().to_owned();
-
-    // What Matrix is *actually, currently* showing: following any edit,
-    // not just the original send.
-    let actual_body: Option<String> = match room.event(&stored_eid, None).await {
-        Ok(evt) => effective_plan_body(&evt),
-        Err(e) => {
-            use matrix_sdk::ruma::api::error::ErrorKind as MatrixErrorKind;
-            if matches!(e.client_api_error_kind(), Some(MatrixErrorKind::NotFound)) {
-                None
-            } else {
-                // Couldn't confirm either way (network hiccup, permissions, ...).
-                // Don't risk creating a duplicate off an inconclusive check.
-                warn!("Reconcile: could not verify plan event {stored_eid} for {week_key} ({e}), leaving it untouched this run");
-                return;
-            }
-        }
-    };
-
-    let action = {
-        let state = ctx.state.lock().await;
-        decide_plan_reconcile_action(
-            &state,
-            year,
-            week,
-            &expected_effective_body,
-            actual_body.as_deref(),
+        (
+            state.weekly_plan_canonical.contains_key(&week_key),
+            plan_has_turns(&state, year, week),
         )
     };
-
-    match action {
-        PlanReconcileAction::NoPlanTracked | PlanReconcileAction::NothingDue => {}
-        PlanReconcileAction::AlreadyConsistent => {
-            info!("Reconcile: {week_key} plan message already matches persisted state (verified against live Matrix content), no repair needed");
-            // Keep the fast-path cache honest too, in case it was stale/missing
-            // even though the live content happened to already be correct.
-            if let Err(e) = register_weekly_plan_message(ctx, year, week, &plan, &stored_eid).await
-            {
-                warn!("Reconcile: failed to refresh cached plan record for {week_key}: {e}");
-            }
+    if !tracked {
+        info!("Reconcile: no weekly plan tracked for {week_key}, nothing to check");
+        return;
+    }
+    let Some(live) = ctx.live.get() else {
+        warn!("Reconcile: the live messages are not open");
+        return;
+    };
+    let id = crate::tracked::plan(year, week);
+    let gone = match live.reconcile_where(|shown| shown.id == id).await {
+        Ok(gone) => gone,
+        Err(e) => {
+            error!("Reconcile: could not check the {week_key} plan message: {e:#}");
+            return;
         }
-        PlanReconcileAction::NeedsEdit { event_id } => {
-            info!("Reconcile: {week_key} plan message differs from persisted state (verified against live Matrix content), editing in place");
-            let already_mentioned = {
-                let state = ctx.state.lock().await;
-                edit_mentions(
-                    &state,
-                    state
-                        .weekly_plan_rendered
-                        .get(&week_key)
-                        .map(String::as_str),
-                    &plan.shown,
-                    crate::state::today(),
-                )
-            };
-            let edit = expected_content.edit(&event_id, already_mentioned);
-            match mxbot_common::send::post(&room, &edit, &SendKey::fresh()).await {
-                Ok(_) => {
-                    match register_weekly_plan_message(ctx, year, week, &plan, &event_id).await {
-                        Ok(()) => {
-                            info!("Reconcile: repaired {week_key} plan message (edited in place)")
-                        }
-                        Err(e) => error!(
-                            "Reconcile: failed to persist repaired {week_key} plan record: {e}"
-                        ),
-                    }
-                }
-                Err(e) => error!("Reconcile: failed to edit {week_key} plan message: {e}"),
-            }
+    };
+    if !gone.iter().any(|shown| shown.id == id) {
+        info!("Reconcile: {week_key} plan message checked against what the server shows");
+        return;
+    }
+    if !due {
+        return;
+    }
+    warn!("Reconcile: stored plan event for {week_key} is missing/inaccessible, recreating");
+    match live
+        .show_as(&id, room.room_id(), mxbot_common::live::Show::anew(false))
+        .await
+    {
+        Ok(true) => info!("Reconcile: recreated the {week_key} plan message and pinned it"),
+        Ok(false) => {
+            warn!("Reconcile: the recreated {week_key} plan message waits for the homeserver")
         }
-        PlanReconcileAction::NeedsRecreate => {
-            warn!(
-                "Reconcile: stored plan event for {week_key} is missing/inaccessible, recreating"
-            );
-            match mxbot_common::send::post(&room, &expected_content, &SendKey::fresh()).await {
-                Ok(new_eid) => {
-                    match register_weekly_plan_message(ctx, year, week, &plan, &new_eid).await {
-                        Ok(()) => {
-                            seed_buttons(&room, &new_eid, &PLAN_BUTTONS).await;
-                            pin_weekly_plan(ctx, &room, Some(&new_eid)).await;
-                            info!("Reconcile: recreated {week_key} plan message ({new_eid}) and pinned it");
-                        }
-                        Err(e) => error!(
-                            "Reconcile: failed to persist recreated {week_key} plan record: {e}"
-                        ),
-                    }
-                }
-                Err(e) => error!("Reconcile: failed to recreate {week_key} plan message: {e}"),
-            }
-        }
+        Err(e) => error!("Reconcile: failed to recreate {week_key} plan message: {e:#}"),
     }
 }
 
@@ -1122,6 +878,7 @@ impl ShownSlot {
 }
 
 /// A weekly plan message: its text, who it notifies, and the slots it shows.
+#[derive(Clone)]
 pub(crate) struct PlanMessage {
     pub(crate) text: String,
     pub(crate) mxids: Vec<String>,
@@ -2057,305 +1814,8 @@ mod tests {
         );
     }
 
-    // ── Startup reconciliation ────────────────────────────────────────────────
-
-    fn timeline_event_from_json(
-        v: serde_json::Value,
-    ) -> matrix_sdk::deserialized_responses::TimelineEvent {
-        let raw: matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncTimelineEvent> =
-            serde_json::from_value(v).unwrap();
-        matrix_sdk::deserialized_responses::TimelineEvent::from_plaintext(raw)
-    }
-
-    #[test]
-    fn effective_plan_body_prefers_a_bundled_edit_over_the_original_content() {
-        // Exercises the actual JSON shape the homeserver bundles under
-        // `unsigned.m.relations.m.replace` for an edited event (per the
-        // Matrix spec's event-replacement aggregation format). This is what
-        // makes `reconcile_on_startup` see the *effective* (post-edit) body
-        // instead of accidentally comparing against the stale original body.
-        let evt = timeline_event_from_json(serde_json::json!({
-            "type": "m.room.message",
-            "event_id": "$plan1:example.org",
-            "sender": "@bot:example.org",
-            "origin_server_ts": 0,
-            "room_id": "!room:example.org",
-            "content": { "msgtype": "m.text", "body": "original text" },
-            "unsigned": {
-                "m.relations": {
-                    "m.replace": {
-                        "type": "m.room.message",
-                        "event_id": "$edit1:example.org",
-                        "sender": "@bot:example.org",
-                        "origin_server_ts": 1,
-                        "room_id": "!room:example.org",
-                        "content": {
-                            "msgtype": "m.text",
-                            "body": "* edited text",
-                            "m.new_content": { "msgtype": "m.text", "body": "edited text" },
-                            "m.relates_to": { "rel_type": "m.replace", "event_id": "$plan1:example.org" }
-                        }
-                    }
-                }
-            }
-        }));
-
-        assert_eq!(effective_plan_body(&evt).as_deref(), Some("edited text"));
-    }
-
-    #[test]
-    fn effective_plan_body_falls_back_to_the_original_body_when_never_edited() {
-        let evt = timeline_event_from_json(serde_json::json!({
-            "type": "m.room.message",
-            "event_id": "$plan1:example.org",
-            "sender": "@bot:example.org",
-            "origin_server_ts": 0,
-            "room_id": "!room:example.org",
-            "content": { "msgtype": "m.text", "body": "never edited" }
-        }));
-
-        assert_eq!(effective_plan_body(&evt).as_deref(), Some("never edited"));
-    }
-
-    #[test]
-    fn effective_plan_body_is_none_for_a_redacted_event() {
-        // Redaction empties `content`, so neither the bundled-edit pointer
-        // nor the plain-body pointer resolves. This is what makes a
-        // redacted (but still fetchable, so not a 404) event correctly fall
-        // into the NeedsRecreate path rather than being misread as an empty
-        // but "matching" body.
-        let evt = timeline_event_from_json(serde_json::json!({
-            "type": "m.room.message",
-            "event_id": "$plan1:example.org",
-            "sender": "@bot:example.org",
-            "origin_server_ts": 0,
-            "room_id": "!room:example.org",
-            "content": {},
-            "unsigned": { "redacted_because": { "type": "m.room.redaction", "event_id": "$r:example.org" } }
-        }));
-
-        assert_eq!(effective_plan_body(&evt), None);
-    }
-
-    #[test]
-    fn effective_plan_body_keeps_a_body_as_it_is_and_an_edit_bundled_without_content() {
-        // a server from before the spec bundled the content of edits names only the edit:
-        // the original body then, every line of it
-        let evt = timeline_event_from_json(serde_json::json!({
-            "type": "m.room.message",
-            "event_id": "$plan1:example.org",
-            "sender": "@bot:example.org",
-            "origin_server_ts": 0,
-            "room_id": "!room:example.org",
-            "content": { "msgtype": "m.notice", "body": "> not a quote\n\nthe plan" },
-            "unsigned": {
-                "m.relations": {
-                    "m.replace": {
-                        "event_id": "$edit1:example.org",
-                        "sender": "@bot:example.org",
-                        "origin_server_ts": 1
-                    }
-                }
-            }
-        }));
-
-        assert_eq!(
-            effective_plan_body(&evt).as_deref(),
-            Some("> not a quote\n\nthe plan")
-        );
-    }
-
-    /// One active group with one due member and a canonical plan event
-    /// already registered for the current week. Mirrors what state looks
-    /// like right after a real plan message has been sent at some point in
-    /// the past. `$plan1:example.org` is a syntactically valid (if fake)
-    /// Matrix event id, used only for equality checks against `NeedsEdit`.
-    fn plan_reconcile_fixture() -> (State, i32, u32, String) {
-        let bob = Person::new_matrix("@bob:example.org");
-        let bid = bob.id.clone();
-        let mut group = CleaningGroup::new("Kitchen");
-        let gid = group.id.clone();
-        group.member_ids = vec![bid.clone()];
-
-        let mut state = State::default();
-        state.persons.push(bob);
-        let (year, week) = (2024, 10);
-        state.slot_assignments.push(SlotAssignment {
-            group_id: gid,
-            slot_index: 0,
-            iso_year: year,
-            iso_week: week,
-            shift: 0,
-            person_id: Some(bid),
-            source: Default::default(),
-        });
-        state.cleaning_groups.push(group);
-
-        let week_key = format!("{year}-W{week:02}");
-        state
-            .weekly_plan_canonical
-            .insert(week_key.clone(), "$plan1:example.org".to_owned());
-        (state, year, week, week_key)
-    }
-
     fn plan1_event_id() -> OwnedEventId {
         "$plan1:example.org".parse().unwrap()
-    }
-
-    #[test]
-    fn reconcile_no_plan_tracked_and_nothing_due_are_left_alone() {
-        let state = State::default();
-        assert_eq!(
-            decide_plan_reconcile_action(&state, 2024, 10, "", None),
-            PlanReconcileAction::NoPlanTracked,
-            "nothing stored for this week at all"
-        );
-
-        let (mut untracked, year, week, week_key) = plan_reconcile_fixture();
-        untracked.weekly_plan_canonical.remove(&week_key);
-        assert_eq!(
-            decide_plan_reconcile_action(&untracked, year, week, "", None),
-            PlanReconcileAction::NoPlanTracked
-        );
-    }
-
-    #[test]
-    fn reconcile_reports_already_consistent_when_state_and_live_matrix_content_match() {
-        let (state, year, week, _) = plan_reconcile_fixture();
-        let (raw_msg, _) = build_weekly_plan(&state, year, week, &state.cleaning_groups);
-
-        // `expected_effective_body` and `actual_body` are the same string,
-        // simulating a `room.event()` fetch that shows exactly what state
-        // expects.
-        assert_eq!(
-            decide_plan_reconcile_action(&state, year, week, &raw_msg, Some(raw_msg.as_str())),
-            PlanReconcileAction::AlreadyConsistent
-        );
-    }
-
-    #[test]
-    fn reconcile_edits_a_stale_matrix_message() {
-        let (state, year, week, _) = plan_reconcile_fixture();
-        let (raw_msg, _) = build_weekly_plan(&state, year, week, &state.cleaning_groups);
-        let stale_live_content = "this is what an old, out-of-date plan text looked like";
-
-        assert_eq!(
-            decide_plan_reconcile_action(&state, year, week, &raw_msg, Some(stale_live_content)),
-            PlanReconcileAction::NeedsEdit {
-                event_id: plan1_event_id()
-            }
-        );
-    }
-
-    #[test]
-    fn reconcile_recreates_a_missing_matrix_message() {
-        let (state, year, week, _) = plan_reconcile_fixture();
-        let (raw_msg, _) = build_weekly_plan(&state, year, week, &state.cleaning_groups);
-
-        // `actual_body: None` is what the caller passes when `room.event()`
-        // confirmed the event is gone (404) or redacted/unusable.
-        assert_eq!(
-            decide_plan_reconcile_action(&state, year, week, &raw_msg, None),
-            PlanReconcileAction::NeedsRecreate
-        );
-    }
-
-    #[test]
-    fn reconcile_edits_when_completion_state_differs_from_what_matrix_shows() {
-        // Matrix still shows the ⬜ open state; state says it's since been
-        // completed. This is the "⬜ vs ✅ drifted" case the task calls out
-        // by name, distinct from an arbitrary stale-text edit.
-        let (mut state, year, week, _) = plan_reconcile_fixture();
-        let (open_text, _) = build_weekly_plan(&state, year, week, &state.cleaning_groups);
-        assert!(open_text.contains('❌'), "{open_text}");
-
-        let bid = state.persons[0].id.clone();
-        let gid = state.cleaning_groups[0].id.clone();
-        state.completions.push(crate::state::Completion {
-            completed_on: None,
-            group_id: gid,
-            slot_id: None,
-            completed_by_id: bid,
-            responsible_person_ids: vec![],
-            iso_year: year,
-            iso_week: week,
-            shift: 0,
-            completed_at: chrono::Utc::now(),
-            skipped: false,
-        });
-        let (expected_now, _) = build_weekly_plan(&state, year, week, &state.cleaning_groups);
-        assert!(
-            expected_now.contains("✅ @bob:example.org"),
-            "{expected_now}"
-        );
-
-        // Matrix (`open_text`) hasn't caught up with the completion yet.
-        assert_eq!(
-            decide_plan_reconcile_action(
-                &state,
-                year,
-                week,
-                &expected_now,
-                Some(open_text.as_str())
-            ),
-            PlanReconcileAction::NeedsEdit {
-                event_id: plan1_event_id()
-            }
-        );
-    }
-
-    #[test]
-    fn reconcile_detects_drift_even_when_the_rendered_cache_agrees_with_state() {
-        // Regression test: state says the expected plan text is A,
-        // `weekly_plan_rendered` (the same-process "what we last believe we
-        // sent" cache) *also* says A, but the actual Matrix message has
-        // since been edited/changed to B by something other than this bot
-        // (or the cache is simply stale/wrong, e.g. after a state restore).
-        // Before this fix, reconciliation compared the expected text only
-        // against `weekly_plan_rendered` and would have reported
-        // AlreadyConsistent here, leaving Matrix at B. It must instead be
-        // driven by the live fetched content: `decide_plan_reconcile_action`
-        // doesn't even accept `weekly_plan_rendered` as an input, by design.
-        let (mut state, year, week, week_key) = plan_reconcile_fixture();
-        let (raw_msg, _) = build_weekly_plan(&state, year, week, &state.cleaning_groups);
-
-        // State and the cache agree with each other ("A")...
-        state.weekly_plan_rendered.insert(week_key, raw_msg.clone());
-
-        // ...but Matrix is actually showing something else ("B").
-        let live_matrix_body = "someone hand-edited this pinned message";
-
-        assert_eq!(
-            decide_plan_reconcile_action(&state, year, week, &raw_msg, Some(live_matrix_body)),
-            PlanReconcileAction::NeedsEdit {
-                event_id: plan1_event_id()
-            },
-            "must repair based on live Matrix content, not the weekly_plan_rendered cache"
-        );
-    }
-
-    #[test]
-    fn reconcile_is_idempotent_across_repeated_runs() {
-        let (state, year, week, _) = plan_reconcile_fixture();
-        let (raw_msg, _) = build_weekly_plan(&state, year, week, &state.cleaning_groups);
-
-        // First pass: Matrix shows something stale, needs a repair.
-        assert_eq!(
-            decide_plan_reconcile_action(&state, year, week, &raw_msg, Some("stale")),
-            PlanReconcileAction::NeedsEdit {
-                event_id: plan1_event_id()
-            }
-        );
-
-        // Once the repair is applied, Matrix shows exactly `raw_msg`:
-        // repeated runs against that same live content must be a no-op,
-        // never a repeat edit and never a duplicate message.
-        for _ in 0..3 {
-            assert_eq!(
-                decide_plan_reconcile_action(&state, year, week, &raw_msg, Some(raw_msg.as_str())),
-                PlanReconcileAction::AlreadyConsistent
-            );
-        }
     }
 
     // ── Next week's heads-up, last reminders ───────────────────────────────────

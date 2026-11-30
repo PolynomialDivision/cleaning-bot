@@ -161,6 +161,7 @@ fn context(state: State) -> (BotContext, PathBuf) {
         directory: Default::default(),
         logins: Default::default(),
         acting: None,
+        live: Default::default(),
     };
     (ctx, path)
 }

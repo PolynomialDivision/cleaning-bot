@@ -213,6 +213,7 @@ fn test_context(state: State) -> (BotContext, PathBuf, OwnedUserId) {
         directory: Default::default(),
         logins: Default::default(),
         acting: None,
+        live: Default::default(),
     };
     (ctx, path, admin)
 }
@@ -254,6 +255,7 @@ pub(super) fn test_context_with_horizon(
         directory: Default::default(),
         logins: Default::default(),
         acting: None,
+        live: Default::default(),
     };
     (ctx, path, admin)
 }

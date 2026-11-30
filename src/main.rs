@@ -43,6 +43,7 @@ mod rhythm;
 mod schedule;
 mod scheduler;
 mod state;
+mod tracked;
 mod trades;
 mod turn_menu;
 mod validate;
@@ -101,6 +102,8 @@ pub struct BotContext {
     /// The Matrix account that sent the event being handled (`acting_as`), whichever person
     /// in the plan it counts as: admin rights are its own, never another account's.
     pub acting: Option<OwnedUserId>,
+    /// The messages the bot keeps up to date by editing them (`tracked`), once open.
+    pub live: tracked::Slot,
 }
 
 impl BotContext {
@@ -271,7 +274,12 @@ async fn main() -> Result<()> {
         directory: directory_read,
         logins: Arc::default(),
         acting: None,
+        live: Arc::default(),
     };
+    // The plan, the reminders and the other messages edited in place (`tracked`); what had to
+    // wait goes out in its own task.
+    let live = tracked::open(&ctx, &client, tracked::outbox(&store_path)?).await?;
+    supervise("live messages", live.run());
     // The plan follows the directory once the first sync is done (the rooms are known).
     let synced = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if let Some(cfg) = config.directory.clone() {
