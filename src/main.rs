@@ -802,9 +802,6 @@ async fn on_reaction(
 /// A redaction: undo a ✅, a 🆘 or a group selector tap. (The bot's own redactions, which
 /// only clear consumed taps, go to no handler.)
 async fn on_redaction(ctx: &BotContext, event: Event, redaction: Redaction) {
-    if event.console && !takes(ctx, &event, Kind::Redaction).await {
-        return;
-    }
     let room = &event.room;
     let client = room.client();
     let _operation = ctx.operations.lock().await;
