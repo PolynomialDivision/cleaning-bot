@@ -2134,6 +2134,34 @@ mod tests {
         assert_eq!(effective_plan_body(&evt), None);
     }
 
+    #[test]
+    fn effective_plan_body_keeps_a_body_as_it_is_and_an_edit_bundled_without_content() {
+        // a server from before the spec bundled the content of edits names only the edit:
+        // the original body then, every line of it
+        let evt = timeline_event_from_json(serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$plan1:example.org",
+            "sender": "@bot:example.org",
+            "origin_server_ts": 0,
+            "room_id": "!room:example.org",
+            "content": { "msgtype": "m.notice", "body": "> not a quote\n\nthe plan" },
+            "unsigned": {
+                "m.relations": {
+                    "m.replace": {
+                        "event_id": "$edit1:example.org",
+                        "sender": "@bot:example.org",
+                        "origin_server_ts": 1
+                    }
+                }
+            }
+        }));
+
+        assert_eq!(
+            effective_plan_body(&evt).as_deref(),
+            Some("> not a quote\n\nthe plan")
+        );
+    }
+
     /// One active group with one due member and a canonical plan event
     /// already registered for the current week. Mirrors what state looks
     /// like right after a real plan message has been sent at some point in
