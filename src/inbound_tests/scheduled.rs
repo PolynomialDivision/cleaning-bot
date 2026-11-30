@@ -72,6 +72,8 @@ impl Bench {
             "{CONFIG}timezone = \"Europe/Berlin\"\nreminder_time = \"09:00\"\nfinal_reminder_weekday = 5\n{extra}"
         ))
         .unwrap();
+        self.ctx.zone =
+            mxbot_common::clock::Zone::or_env_from(config.schedule.timezone, None).unwrap();
         self.ctx.config = Arc::new(config);
         self.keep(house()).await;
         self.sends_by_transaction().await;
@@ -481,4 +483,65 @@ async fn a_bot_started_with_the_state_file_of_the_image_before_posts_nothing_twi
     assert_eq!(names(&posts[0]), ["alice"]);
     let st = b.state().await;
     assert_eq!(st.weekly_plan_canonical["2027-W12"], "$tx-weekly-2027-12");
+}
+
+/// The autumn change with the time at 02:30, the bot down over the first 02:30 and up at 02:10
+/// of the second hour: the slot ran at its time (the first 02:30), so it goes out at once
+/// (before: the scheduler waited for the second 02:30, 20 minutes on).
+#[tokio::test]
+async fn in_the_repeated_hour_a_slot_missed_at_its_time_goes_out_at_once() {
+    let mut b = cleaning_bot().await;
+    b.in_berlin("").await;
+    let config: Config = toml::from_str(&format!(
+        "{CONFIG}timezone = \"Europe/Berlin\"\nreminder_time = \"02:30\"\nfinal_reminder_weekday = 5\nreminder_weekday = 6\n"
+    ))
+    .unwrap();
+    b.ctx.config = Arc::new(config);
+    let mut s = b.started_again().await;
+    at(&mut s, "2027-10-31T01:10:00Z").await;
+    assert_eq!(kinds(&b.said().await), ["🧹 Week 43", "⏰"]);
+    at(&mut s, "2027-10-31T01:40:00Z").await;
+    assert_eq!(b.said().await, Vec::<String>::new());
+}
+
+/// The status file shows the scheduler as scheduled: a round a day expected at least, the next
+/// time it posts due (before: ticking every 30 minutes, no time due).
+#[tokio::test]
+async fn the_status_file_shows_when_the_scheduler_posts_next() {
+    use mxbot_common::supervise;
+    let b = cleaning_bot().await;
+    let alive = supervise::report("cleaning scheduler under test");
+    let task = || {
+        supervise::snapshot()
+            .into_iter()
+            .find(|t| t.name == "cleaning scheduler under test")
+            .unwrap()
+    };
+    let run = tokio::spawn(crate::scheduler::run(
+        b.ctx.clone(),
+        b.bot.client.clone(),
+        alive,
+    ));
+    for _ in 0..500 {
+        if task().next_due.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    run.abort();
+    let task = task();
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    assert_eq!(task.kind, supervise::Kind::Scheduled);
+    assert_eq!(task.expected, Some(day));
+    // the bench's room posts at 09:00 UTC: today's or tomorrow's
+    let due: DateTime<Utc> = task.next_due.expect("a time due").into();
+    let today = Utc::now()
+        .date_naive()
+        .and_hms_opt(9, 0, 0)
+        .unwrap()
+        .and_utc();
+    assert!(
+        due == today || due == today + chrono::Duration::days(1),
+        "{due}"
+    );
 }

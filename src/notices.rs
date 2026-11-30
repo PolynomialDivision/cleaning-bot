@@ -254,7 +254,7 @@ fn txn_id(changes: &[Change]) -> String {
 pub(crate) async fn run(
     ctx: &BotContext,
     room: &Room,
-    local_now: chrono::DateTime<chrono_tz::Tz>,
+    local_now: chrono::DateTime<mxbot_common::clock::Tz>,
 ) -> anyhow::Result<()> {
     let today = local_now.date_naive();
     let send_now = may_send(

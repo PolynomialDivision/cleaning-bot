@@ -163,6 +163,7 @@ fn context(state: State) -> (BotContext, PathBuf) {
         acting: None,
         live: Default::default(),
         privacy: Default::default(),
+        zone: mxbot_common::clock::Zone::UTC,
     };
     (ctx, path)
 }

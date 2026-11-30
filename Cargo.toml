@@ -12,7 +12,6 @@ anyhow        = "1"
 tempfile      = "3"
 axum          = "0.7"
 chrono        = { version = "0.4", features = ["serde"] }
-chrono-tz     = "0.9"
 hex           = "0.4"
 mime          = "0.3"
 rand          = "0.8"
@@ -20,7 +19,7 @@ rand          = "0.8"
 reqwest       = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 sha2          = "0.10"
 uuid          = { version = "1", features = ["v4", "v5"] }
-mxbot-common  = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["calendar", "directory", "web"] }
+mxbot-common  = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["calendar", "directory", "schedule", "web"] }
 serde         = { version = "1", features = ["derive"] }
 serde_json    = "1"
 tokio         = { version = "1", features = ["full"] }
@@ -29,7 +28,7 @@ tracing       = "0.1"
 
 [dev-dependencies]
 # The mock homeserver (mxbot_common::testing) for the tests of what reaches the bot.
-mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["calendar", "directory", "web", "testing"] }
+mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["calendar", "directory", "schedule", "web", "testing"] }
 # A fake homeserver for the Matrix profile lookups (src/names.rs).
 wiremock = "0.6"
 # Requests against the website's router (src/web/tests.rs).

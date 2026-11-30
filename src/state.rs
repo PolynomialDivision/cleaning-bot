@@ -1,5 +1,6 @@
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
+use mxbot_common::clock::{Tz, Zone};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -1859,13 +1860,17 @@ pub fn weeks_between(from: (i32, u32), to: (i32, u32)) -> i64 {
 /// to know about local time rather than threading `Config` through every
 /// call site. Falls back to UTC when unset (e.g. in unit tests), which keeps
 /// existing UTC-based test expectations valid.
-static TIMEZONE: OnceLock<chrono_tz::Tz> = OnceLock::new();
+static TIMEZONE: OnceLock<Tz> = OnceLock::new();
+
+/// What "now" falls back to before `set_timezone` (unit tests that never start the bot; the
+/// bot sets its zone, `Zone::or_env`, before any use).
+const UTC: Tz = Zone::UTC.0;
 
 /// Must be called at most once, before the first `current_iso_week()` call
 /// that should observe it (i.e. very early in `main`, right after the config
 /// is parsed). Later calls are ignored: matches the "set once at startup"
 /// contract.
-pub fn set_timezone(tz: chrono_tz::Tz) {
+pub fn set_timezone(tz: Tz) {
     let _ = TIMEZONE.set(tz);
 }
 
@@ -1877,17 +1882,17 @@ pub fn set_timezone(tz: chrono_tz::Tz) {
 /// experience it as the new week (including across a bot restart timed
 /// exactly then).
 pub fn current_iso_week() -> (i32, u32) {
-    let tz = TIMEZONE.get().copied().unwrap_or(chrono_tz::UTC);
+    let tz = TIMEZONE.get().copied().unwrap_or(UTC);
     iso_week_at(Utc::now(), tz)
 }
 
 /// Today's date in the configured local timezone (see `current_iso_week`).
-pub fn local_time(at: DateTime<Utc>) -> DateTime<chrono_tz::Tz> {
-    at.with_timezone(&TIMEZONE.get().copied().unwrap_or(chrono_tz::UTC))
+pub fn local_time(at: DateTime<Utc>) -> DateTime<Tz> {
+    at.with_timezone(&TIMEZONE.get().copied().unwrap_or(UTC))
 }
 
 pub fn today() -> NaiveDate {
-    let tz = TIMEZONE.get().copied().unwrap_or(chrono_tz::UTC);
+    let tz = TIMEZONE.get().copied().unwrap_or(UTC);
     Utc::now().with_timezone(&tz).date_naive()
 }
 
@@ -1895,7 +1900,7 @@ pub fn today() -> NaiveDate {
 /// behaviour is unit-testable without touching the process-global
 /// `TIMEZONE` (which, being a `OnceLock`, can only ever be set once per test
 /// binary run and would otherwise leak into every other test).
-fn iso_week_at(now: DateTime<Utc>, tz: chrono_tz::Tz) -> (i32, u32) {
+fn iso_week_at(now: DateTime<Utc>, tz: Tz) -> (i32, u32) {
     let d = now.with_timezone(&tz).date_naive();
     (d.iso_week().year(), d.iso_week().week())
 }
@@ -1944,12 +1949,12 @@ mod tests {
         // would all disagree with what week users experience locally.
         let sunday_2330_utc: DateTime<Utc> = "2024-01-14T23:30:00Z".parse().unwrap();
         assert_eq!(
-            iso_week_at(sunday_2330_utc, chrono_tz::UTC),
+            iso_week_at(sunday_2330_utc, mxbot_common::clock::Zone::UTC.tz()),
             (2024, 2),
             "still week 2 in UTC itself"
         );
         assert_eq!(
-            iso_week_at(sunday_2330_utc, chrono_tz::Europe::Berlin),
+            iso_week_at(sunday_2330_utc, mxbot_common::clock::Zone::DEFAULT.tz()),
             (2024, 3),
             "already week 3 in Europe/Berlin"
         );

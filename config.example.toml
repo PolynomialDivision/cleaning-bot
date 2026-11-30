@@ -48,7 +48,8 @@ final_reminder_weekday = 5    # Saturday
 # Local time (HH:MM) from which the plan and reminders are sent each day.
 reminder_time = "09:00"
 
-# IANA timezone used for weekdays, dates and reminder times.
+# IANA timezone used for weekdays, dates and reminder times. Without it: the
+# TZ environment variable (compose sets it), else Europe/Berlin.
 timezone = "Europe/Berlin"
 
 # How many due weeks per group are planned ahead (1–104). Planned weeks are

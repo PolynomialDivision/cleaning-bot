@@ -332,6 +332,7 @@ async fn cleaning_bot_with(first: impl FnOnce(InboundBuilder) -> InboundBuilder)
         acting: None,
         live: Default::default(),
         privacy: bot.privacy(),
+        zone: mxbot_common::clock::Zone::UTC,
     };
     crate::tracked::open(&ctx, &bot.client, fast_outbox(dir.path()))
         .await

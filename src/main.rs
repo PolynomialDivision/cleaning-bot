@@ -112,6 +112,8 @@ pub struct BotContext {
     pub live: tracked::Slot,
     /// The bot's one verdict on its private chats (`private`), shared with its admin console.
     pub privacy: mxbot_common::private::Verdicts,
+    /// The house's zone: `[schedule] timezone`, else `TZ`, else Berlin (`Zone::or_env`).
+    pub zone: mxbot_common::clock::Zone,
 }
 
 impl BotContext {
@@ -182,7 +184,8 @@ async fn main() -> Result<()> {
     // state load, etc.) so "what week is it" is decided in the configured
     // local timezone from the very first use, not just once the scheduler
     // ticks.
-    state::set_timezone(config.schedule.timezone);
+    let zone = mxbot_common::clock::Zone::or_env(config.schedule.timezone)?;
+    state::set_timezone(zone.tz());
 
     let store_path = mxbot_common::config::store_path_from_env();
     tokio::fs::create_dir_all(&store_path).await?;
@@ -284,6 +287,7 @@ async fn main() -> Result<()> {
         acting: None,
         live: Arc::default(),
         privacy: bot.privacy(),
+        zone,
     };
     // The plan, the reminders and the other messages edited in place (`tracked`); what had to
     // wait goes out in its own task.
