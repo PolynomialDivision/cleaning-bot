@@ -2146,3 +2146,33 @@ async fn a_plan_due_while_the_homeserver_is_away_is_posted_once_it_is_back() {
         ["✅", "🆘", "🔄", "🙋"].map(|key| format!("{plan} {key}"))
     );
 }
+
+/// `!plan announce` twice while the homeserver is away: one plan once it is back (the second
+/// is the post that waits, not one more). What the command runs, without its answer (which
+/// would wait for the server through all its tries).
+#[tokio::test]
+async fn two_announcements_while_the_homeserver_is_away_post_one_plan() {
+    let b = cleaning_bot().await;
+    b.plan_as_left().await;
+    let away = b.away_for_messages().await;
+    let (year, week) = state::current_iso_week();
+    for _ in 0..2 {
+        let announced =
+            crate::scheduler::announce_weekly_plan(&b.ctx, &b.house(), year, week).await;
+        assert!(announced.is_err(), "{announced:?}");
+    }
+    b.sends().await;
+
+    away.set(false);
+    b.live_round().await;
+    b.live_round().await;
+    let sent = b.sent().await;
+    let lines: Vec<String> = sent.iter().map(describe).collect();
+    assert_eq!(count(&lines, "house say 🧹"), 1, "{lines:?}");
+    let plan = b.state().await.weekly_plan_canonical[&format!("{year}-W{week:02}")].clone();
+    assert_ne!(plan, PLAN);
+    assert_eq!(
+        buttons_of(&sent),
+        ["✅", "🆘", "🔄", "🙋"].map(|key| format!("{plan} {key}"))
+    );
+}
