@@ -568,23 +568,10 @@ fn selector_edit(id: &OwnedEventId, text: &str) -> Message {
 /// no undo. Without the power to redact others' events the reaction just
 /// stays: the tap is recorded by its ID and counts once anyway, and
 /// removing it by hand undoes it.
-pub async fn consume_tap(room: &Room, reaction_id: &OwnedEventId, bot: &OwnedUserId) {
-    let allowed = room
-        .power_levels()
-        .await
-        .is_ok_and(|levels| levels.user_can_redact_event_of_other(bot));
-    if !allowed {
-        tracing::debug!(
-            "No power to redact taps in {}; leaving them",
-            room.room_id()
-        );
-        return;
-    }
+pub async fn consume_tap(room: &Room, reaction_id: &OwnedEventId) {
     // Keyed by the tap: taken away once, also when the tap is handed over again.
     let key = SendKey::new("cleaning:consume", reaction_id);
-    if let Err(e) = mxbot_common::send::redact(room, reaction_id, None, &key).await {
-        tracing::warn!("Failed to clear a group selector tap: {e}");
-    }
+    mxbot_common::reaction::consume(room, reaction_id, &key).await;
 }
 
 /// Whether `selector` stands in `room`. Selectors from before they knew

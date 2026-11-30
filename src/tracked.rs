@@ -32,6 +32,7 @@ use mxbot_common::{
 use tracing::warn;
 
 use crate::{
+    reactions,
     scheduler::{self, PlanMessage},
     state::State,
     BotContext,
@@ -161,22 +162,37 @@ fn reminder_now(ctx: &BotContext, state: &State, event: &str) -> Option<String> 
         .map(|(text, _)| text)
 }
 
+/// The live messages in `state` (the cleaning room `house`, in `this_week`), and whether taps
+/// on them still count (read back after a restart or a gap): the plans and reminders of this
+/// week, and of last week while one of its turns is still open.
+pub(crate) fn shown_in(state: &State, house: &RoomId, this_week: (i32, u32)) -> Vec<Shown> {
+    let mut shown = Vec::new();
+    let taps = |shown: Shown, week: (i32, u32)| match reactions::taps_count(state, week, this_week)
+    {
+        true => shown.taps(),
+        false => shown,
+    };
+    for (key, event) in &state.weekly_plan_canonical {
+        if let (Ok(event), Some(week)) = (OwnedEventId::try_from(event.as_str()), parse_week(key)) {
+            shown.push(taps(Shown::new(format!("plan:{key}"), house, &event), week));
+        }
+    }
+    for (event, r) in &state.reminder_messages {
+        if let Ok(event) = OwnedEventId::try_from(event.as_str()) {
+            let week = (r.iso_year, r.iso_week);
+            shown.push(taps(
+                Shown::new(reminder(event.as_str()), house, &event),
+                week,
+            ));
+        }
+    }
+    shown
+}
+
 impl Source for Tracked {
     async fn shown(&self) -> Vec<Shown> {
         let state = self.ctx.state.lock().await;
-        let house = &self.ctx.room_id;
-        let mut shown = Vec::new();
-        for (key, event) in &state.weekly_plan_canonical {
-            if let Ok(event) = OwnedEventId::try_from(event.as_str()) {
-                shown.push(Shown::new(format!("plan:{key}"), house, &event));
-            }
-        }
-        for event in state.reminder_messages.keys() {
-            if let Ok(event) = OwnedEventId::try_from(event.as_str()) {
-                shown.push(Shown::new(reminder(event.as_str()), house, &event));
-            }
-        }
-        shown
+        shown_in(&state, &self.ctx.room_id, crate::state::current_iso_week())
     }
 
     async fn render(&self, id: &str, room_id: &RoomId, _purpose: Purpose) -> Option<View> {
@@ -303,6 +319,26 @@ fn messages(ctx: &BotContext) -> Option<&Messages> {
         warn!("The live messages are not open: nothing is posted or edited");
     }
     live
+}
+
+/// The bot's messages in `room` whose taps it still acts on: the live ones (`Live::tracked`)
+/// and the others (`reactions::awaited`). For the inbound pipeline's read-back.
+pub async fn taps_awaited(ctx: &BotContext, room: &RoomId) -> Vec<OwnedEventId> {
+    let mut ids = match ctx.live.get() {
+        Some(live) => live.tracked(room).await,
+        None => Vec::new(),
+    };
+    let state = ctx.state.lock().await;
+    ids.extend(reactions::awaited(
+        &state,
+        &ctx.room_id,
+        room,
+        crate::state::today(),
+        crate::state::current_iso_week(),
+    ));
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// Edit the live message `id` in `room` to what it shows now (`Live::update`).

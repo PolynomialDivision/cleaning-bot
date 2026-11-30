@@ -36,7 +36,7 @@ use chrono::NaiveDate;
 use mxbot_common::{
     format::{Message, Notify},
     matrix_sdk::{
-        ruma::{EventId, OwnedEventId, OwnedUserId, UserId},
+        ruma::{EventId, OwnedEventId, UserId},
         Client, Room,
     },
     send::SendKey,
@@ -770,7 +770,6 @@ pub async fn on_reaction(
     sender: &UserId,
     reacted_to: &str,
     key: &str,
-    bot: &OwnedUserId,
     tap: &SendKey,
 ) -> bool {
     let today = crate::state::today();
@@ -791,7 +790,7 @@ pub async fn on_reaction(
         if menu.last_tap.as_deref() == Some(reaction_id.as_str()) {
             // Carried out already (handed over again after a crash): only take it away.
             drop(state);
-            crate::onboarding::consume_tap(room, &reaction_id.to_owned(), bot).await;
+            crate::onboarding::consume_tap(room, &reaction_id.to_owned()).await;
             return true;
         }
         let tapped = self::tap(&state, &mut menu, key, today);
@@ -902,7 +901,7 @@ pub async fn on_reaction(
             Err(e) => tracing::warn!("A take menu with a bad event ID {reacted_to}: {e}"),
         }
     } else {
-        crate::onboarding::consume_tap(room, &reaction_id.to_owned(), bot).await;
+        crate::onboarding::consume_tap(room, &reaction_id.to_owned()).await;
     }
     true
 }

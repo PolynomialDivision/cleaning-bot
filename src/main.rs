@@ -423,16 +423,7 @@ async fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
             let ctx = ctx.clone();
             move |room: OwnedRoomId| {
                 let ctx = ctx.clone();
-                async move {
-                    let state = ctx.state.lock().await;
-                    reactions::awaited(
-                        &state,
-                        &ctx.room_id,
-                        &room,
-                        state::today(),
-                        state::current_iso_week(),
-                    )
-                }
+                async move { tracked::taps_awaited(&ctx, &room).await }
             }
         })
         .rooms(Rooms::check_kind({
@@ -451,11 +442,9 @@ async fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
         })
         .on_reaction({
             let ctx = ctx.clone();
-            let bot_user_id = bot.user_id.clone();
             move |event: Event, reaction: Reaction| {
                 let ctx = ctx.clone();
-                let bot_user_id = bot_user_id.clone();
-                async move { on_reaction(&ctx, &bot_user_id, event, reaction).await }
+                async move { on_reaction(&ctx, event, reaction).await }
             }
         })
         .on_redaction({
@@ -579,12 +568,7 @@ async fn on_message(ctx: &BotContext, event: Event, said: Said) {
 
 /// A reaction: a paper confirmation, a selector, turn menu or help board button, a swap, or a
 /// ✅ on the plan or a reminder.
-async fn on_reaction(
-    ctx: &BotContext,
-    bot_user_id: &OwnedUserId,
-    event: Event,
-    reaction: Reaction,
-) {
+async fn on_reaction(ctx: &BotContext, event: Event, reaction: Reaction) {
     // From an admin's direct chat, as from any room: only as `takes` says.
     if event.console && !takes(ctx, &event, Kind::Reaction).await {
         return;
@@ -624,7 +608,7 @@ async fn on_reaction(
     .await
     {
         Ok(true) => {
-            onboarding::consume_tap(room, &event.event_id, bot_user_id).await;
+            onboarding::consume_tap(room, &event.event_id).await;
             return;
         }
         Err(e) => {
@@ -683,7 +667,7 @@ async fn on_reaction(
             // Only once the tap is safely saved: take the reaction away, so the same number
             // can be tapped again. Never an undo, see the redaction handler.
             if saved && recorded {
-                onboarding::consume_tap(room, &event.event_id, bot_user_id).await;
+                onboarding::consume_tap(room, &event.event_id).await;
             }
             return;
         }
@@ -697,7 +681,6 @@ async fn on_reaction(
         &sender,
         &reacted_to,
         &emoji_key,
-        bot_user_id,
         &key,
     )
     .await
@@ -724,7 +707,7 @@ async fn on_reaction(
         )
         .await;
         // Take the button press back, so it can be pressed again.
-        onboarding::consume_tap(room, &event.event_id, bot_user_id).await;
+        onboarding::consume_tap(room, &event.event_id).await;
         return;
     }
 

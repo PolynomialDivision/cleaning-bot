@@ -901,11 +901,21 @@ async fn only_messages_that_still_wait_for_taps_are_read_back() {
             ..Default::default()
         },
     );
+    // the live messages that take taps, and the other messages that wait for them
     let ids = |room_id: &str| -> Vec<String> {
-        crate::reactions::awaited(&st, room(HOUSE), room(room_id), today, (year, week))
-            .iter()
-            .map(ToString::to_string)
-            .collect()
+        let mut ids: Vec<String> = crate::tracked::shown_in(&st, room(HOUSE), (year, week))
+            .into_iter()
+            .filter(|shown| shown.taps && shown.room == room(room_id))
+            .map(|shown| shown.event.to_string())
+            .chain(
+                crate::reactions::awaited(&st, room(HOUSE), room(room_id), today, (year, week))
+                    .iter()
+                    .map(ToString::to_string),
+            )
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
     };
     assert_eq!(ids(HOUSE), [BOARD, "$open", PLAN, REMINDER]);
     assert_eq!(ids(CHAT), ["$selector"]);
@@ -992,13 +1002,7 @@ impl Bench {
             target: eid(target),
             key: key.to_owned(),
         };
-        crate::on_reaction(
-            &self.ctx,
-            &OwnedUserId::try_from(BOT_USER).unwrap(),
-            event,
-            tap,
-        )
-        .await;
+        crate::on_reaction(&self.ctx, event, tap).await;
     }
 
     /// `sender`'s redaction `id` of `target` handed to the bot's handler twice (as
@@ -1334,7 +1338,6 @@ async fn consume_tap_takes_a_tap_away_only_with_the_power_to_redact() {
     let b = cleaning_bot().await;
     b.sends_by_transaction().await;
     let house = b.bot.client.get_room(room(HOUSE)).unwrap();
-    let bot = OwnedUserId::try_from(BOT_USER).unwrap();
     let power = |id: &str, bot_level: i64| {
         raw(
             json!({"type": "m.room.power_levels", "state_key": "", "sender": ADMIN,
@@ -1349,20 +1352,20 @@ async fn consume_tap_takes_a_tap_away_only_with_the_power_to_redact() {
 
     // power levels known, but the bot below `redact`: the tap stays
     b.deliver(HOUSE, vec![create, power("$low", 0)]).await;
-    crate::onboarding::consume_tap(&house, &eid("$tap"), &bot).await;
+    crate::onboarding::consume_tap(&house, &eid("$tap")).await;
     assert_eq!(b.sends().await, Vec::<String>::new());
 
     // the bot at `redact`: taken away, once
     b.deliver(HOUSE, vec![power("$high", 50)]).await;
-    crate::onboarding::consume_tap(&house, &eid("$tap"), &bot).await;
+    crate::onboarding::consume_tap(&house, &eid("$tap")).await;
     assert_eq!(b.sends().await, ["house redact $tap"]);
 
     // asked again for the same tap (handed over again): the same transaction
     let before = b.transactions().await;
-    crate::onboarding::consume_tap(&house, &eid("$tap"), &bot).await;
+    crate::onboarding::consume_tap(&house, &eid("$tap")).await;
     assert_eq!(b.transactions().await, before);
     // another tap: a transaction of its own
-    crate::onboarding::consume_tap(&house, &eid("$other"), &bot).await;
+    crate::onboarding::consume_tap(&house, &eid("$other")).await;
     assert_eq!(b.transactions().await.len(), before.len() + 1);
 }
 

@@ -24,11 +24,12 @@ use crate::{
     BotContext,
 };
 
-/// The bot's messages in `room` whose reactions it still acts on (`today`, in `this_week`):
-/// what the inbound pipeline reads back after a restart or a gap in the sync, one request
-/// each. In any room: live group selectors and turn menus, photo proposals waiting for ✅ or
-/// ❌. In the cleaning room besides: the plans and reminders of this week (and of last week
-/// while one of its turns is still open), the help boards, the requests, questions and early
+/// The bot's messages in `room` whose reactions it still acts on (`today`, in `this_week`)
+/// and that are not live messages (those are `Live::tracked`, `tracked`): what the inbound
+/// pipeline reads back after a restart or a gap in the sync, one request each. In any room:
+/// live group selectors and turn menus, photo proposals waiting for ✅ or ❌. In the cleaning
+/// room besides: plans of this week (and of last week while one of its turns is still open)
+/// that are not the week's plan any more, the help boards, the requests, questions and early
 /// swaps a tap still changes. Settled ones are left out.
 pub fn awaited(
     state: &State,
@@ -66,21 +67,18 @@ pub fn awaited(
             .map(|(id, _)| id.as_str()),
     );
     if room == cleaning_room {
-        let last_week = crate::state::add_weeks(this_week.0, this_week.1, -1);
-        let last_week_open = week_open(state, last_week);
-        let current = |week: (i32, u32)| week == this_week || (week == last_week && last_week_open);
+        let live: std::collections::HashSet<&str> = state
+            .weekly_plan_canonical
+            .values()
+            .map(String::as_str)
+            .collect();
         ids.extend(
             state
                 .weekly_plan_event_ids
                 .iter()
-                .filter(|(_, week)| current(**week))
-                .map(|(id, _)| id.as_str()),
-        );
-        ids.extend(
-            state
-                .reminder_messages
-                .iter()
-                .filter(|(_, r)| current((r.iso_year, r.iso_week)))
+                .filter(|(id, week)| {
+                    !live.contains(id.as_str()) && taps_count(state, **week, this_week)
+                })
                 .map(|(id, _)| id.as_str()),
         );
         ids.extend(state.help_boards.iter().map(String::as_str));
@@ -117,6 +115,13 @@ pub fn awaited(
     ids.into_iter()
         .filter_map(|id| OwnedEventId::try_from(id).ok())
         .collect()
+}
+
+/// Whether a ✅ (or 🆘) on a plan or reminder of `week` still counts, in `this_week`: it is this
+/// week's, or last week's while one of its turns is still open.
+pub(crate) fn taps_count(state: &State, week: (i32, u32), this_week: (i32, u32)) -> bool {
+    let last_week = crate::state::add_weeks(this_week.0, this_week.1, -1);
+    week == this_week || (week == last_week && week_open(state, last_week))
 }
 
 /// Whether a turn of `week` someone holds is not done yet: a ✅ on that week's plan or

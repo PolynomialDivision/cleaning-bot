@@ -1354,9 +1354,7 @@ enum Tap {
 
 /// Take a button press back, so the button can be pressed again.
 async fn consume(room: &Room, reaction_id: &EventId) {
-    if let Some(bot) = room.client().user_id().map(ToOwned::to_owned) {
-        crate::onboarding::consume_tap(room, &reaction_id.to_owned(), &bot).await;
-    }
+    crate::onboarding::consume_tap(room, &reaction_id.to_owned()).await;
 }
 
 /// 🙋 or 🔄 (`swap`) on request `request_id`: ask the sender to confirm
