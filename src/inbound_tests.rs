@@ -903,7 +903,7 @@ async fn only_messages_that_still_wait_for_taps_are_read_back() {
     );
     // the live messages that take taps, and the other messages that wait for them
     let ids = |room_id: &str| -> Vec<String> {
-        let mut ids: Vec<String> = crate::tracked::shown_in(&st, room(HOUSE), (year, week))
+        let mut ids: Vec<String> = crate::tracked::shown_in(&st, room(HOUSE), (year, week), today)
             .into_iter()
             .filter(|shown| shown.taps && shown.room == room(room_id))
             .map(|shown| shown.event.to_string())
@@ -2084,4 +2084,65 @@ async fn a_reminder_sent_again_after_a_crash_gets_its_buttons_once() {
     let again = send().await.unwrap().unwrap();
     assert_eq!(again, first);
     assert_eq!(b.transactions().await, transactions);
+}
+
+/// A selector in a room the server does not say is the person's private chat: not edited, as
+/// before every edit there (`private`); one in the cleaning room is.
+#[tokio::test]
+async fn a_selector_outside_a_private_chat_is_not_edited() {
+    let b = cleaning_bot().await;
+    b.plan_as_left().await;
+    {
+        let mut st = b.ctx.state.lock().await;
+        for (event, room_id) in [("$elsewhere", OTHER), ("$here", HOUSE)] {
+            let mut selector = crate::onboarding::new_selector(&st, ALICE, false);
+            selector.room_id = room_id.into();
+            selector.rendered = "an older text".into();
+            st.group_selectors.insert(event.into(), selector);
+        }
+    }
+    b.sends().await;
+    crate::onboarding::refresh_all_selectors(&b.ctx, &b.bot.client).await;
+    let sent = b.sent().await;
+    let edited: Vec<String> = sent.iter().map(|s| edit_of(s).0).collect();
+    assert_eq!(edited, ["$here"]);
+    let st = b.state().await;
+    assert_eq!(st.group_selectors["$elsewhere"].rendered, "an older text");
+}
+
+/// The weekly plan due while the homeserver is away: posted once it is back, also after a
+/// restart, under its transaction ID, with its buttons (before: the next round tried again).
+#[tokio::test]
+async fn a_plan_due_while_the_homeserver_is_away_is_posted_once_it_is_back() {
+    let mut b = cleaning_bot().await;
+    let config: Config = toml::from_str(&format!(
+        "{CONFIG}reminder_time = \"00:00\"\nreminder_weekday = 0\nfinal_reminder_weekday = 6\n"
+    ))
+    .unwrap();
+    b.ctx.config = Arc::new(config);
+    b.ctx.state.lock().await.weekly_plan_event_ids.clear();
+    let away = b.away_for_messages().await;
+    crate::scheduler::tick(&b.ctx, &b.bot.client).await.unwrap();
+    let (year, week) = state::current_iso_week();
+    let week_key = format!("{year}-W{week:02}");
+    assert!(!b
+        .state()
+        .await
+        .weekly_plan_canonical
+        .contains_key(&week_key));
+    b.sends().await;
+
+    b.restart().await;
+    away.set(false);
+    b.live_round().await;
+    b.live_round().await;
+    let sent = b.sent().await;
+    let lines: Vec<String> = sent.iter().map(describe).collect();
+    assert_eq!(count(&lines, "house say 🧹"), 1, "{lines:?}");
+    let plan = b.state().await.weekly_plan_canonical[&week_key].clone();
+    assert_eq!(plan, format!("$ev-weekly-{year}-{week}"));
+    assert_eq!(
+        buttons_of(&sent),
+        ["✅", "🆘", "🔄", "🙋"].map(|key| format!("{plan} {key}"))
+    );
 }

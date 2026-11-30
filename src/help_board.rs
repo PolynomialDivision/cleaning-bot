@@ -68,23 +68,14 @@ pub fn board_text() -> String {
         .to_owned()
 }
 
-/// Post a board in the cleaning room and seed its buttons.
-pub async fn post(ctx: &BotContext, room: &Room) -> Result<OwnedEventId> {
-    let event_id =
-        mxbot_common::send::post(room, &format::message(&board_text()), &SendKey::fresh()).await?;
-    {
-        let mut state = ctx.state.lock().await;
-        state.help_boards.insert(event_id.to_string());
-        state.save(&ctx.state_path).await?;
+/// Post a board in the cleaning room with its buttons (a live message, `tracked`: kept in
+/// `help_boards` once it is out).
+pub async fn post(ctx: &BotContext, room: &Room) -> Result<()> {
+    let how = mxbot_common::live::Show::anew(false);
+    match crate::tracked::show(ctx, crate::tracked::BOARD, room.room_id(), how).await? {
+        true => Ok(()),
+        false => anyhow::bail!("the help board waits for the homeserver"),
     }
-    let keys = BUTTONS.map(|(emoji, _)| emoji);
-    let sent = reaction::buttons(room, &event_id, &keys, &SendKey::fresh()).await;
-    for (emoji, result) in keys.iter().zip(sent) {
-        if let Err(e) = result {
-            tracing::warn!("Failed to seed {emoji} on the help board: {e}");
-        }
-    }
-    Ok(event_id)
 }
 
 /// `account` tapped `action` on `board` (in the cleaning room `room`), as

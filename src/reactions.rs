@@ -27,10 +27,9 @@ use crate::{
 /// The bot's messages in `room` whose reactions it still acts on (`today`, in `this_week`)
 /// and that are not live messages (those are `Live::tracked`, `tracked`): what the inbound
 /// pipeline reads back after a restart or a gap in the sync, one request each. In any room:
-/// live group selectors and turn menus, photo proposals waiting for ✅ or ❌. In the cleaning
-/// room besides: plans of this week (and of last week while one of its turns is still open)
-/// that are not the week's plan any more, the help boards, the requests, questions and early
-/// swaps a tap still changes. Settled ones are left out.
+/// photo proposals waiting for ✅ or ❌. In the cleaning room besides: plans of this week (and
+/// of last week while one of its turns is still open) that are not the week's plan any more,
+/// the requests, questions and early swaps a tap still changes. Settled ones are left out.
 pub fn awaited(
     state: &State,
     cleaning_room: &RoomId,
@@ -39,26 +38,6 @@ pub fn awaited(
     this_week: (i32, u32),
 ) -> Vec<OwnedEventId> {
     let mut ids: Vec<&str> = Vec::new();
-    ids.extend(
-        state
-            .group_selectors
-            .iter()
-            .filter(|(_, s)| {
-                if s.room_id.is_empty() {
-                    room == cleaning_room
-                } else {
-                    s.room_id == room.as_str()
-                }
-            })
-            .map(|(id, _)| id.as_str()),
-    );
-    ids.extend(
-        state
-            .turn_menus
-            .iter()
-            .filter(|(_, m)| m.room_id == room.as_str() && crate::turn_menu::live(state, m, today))
-            .map(|(id, _)| id.as_str()),
-    );
     ids.extend(
         state
             .paper_scans
@@ -81,7 +60,6 @@ pub fn awaited(
                 })
                 .map(|(id, _)| id.as_str()),
         );
-        ids.extend(state.help_boards.iter().map(String::as_str));
         ids.extend(
             state
                 .help_requests

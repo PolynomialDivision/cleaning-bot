@@ -1,16 +1,22 @@
 //! The bot's messages it keeps up to date by editing them, as live messages
-//! (`mxbot_common::live`): the weekly plan and the reminders.
+//! (`mxbot_common::live`): the weekly plan, the reminders, the group selectors, the turn menus,
+//! and the help boards (posted with their buttons, never edited).
 //!
 //! Where each one is and what it shows stays in `state.json` as before: the plan by week
 //! (`weekly_plan_canonical`, its text in `weekly_plan_rendered`), the reminders by event
-//! (`reminder_messages`, their text in `rendered`). [`Tracked`] reads that for [`Live`]; the
+//! (`reminder_messages`, their text in `rendered`), selectors and menus by event
+//! (`group_selectors`, `turn_menus`, with `rendered`), boards in `help_boards`. [`Tracked`] reads
+//! that for [`Live`]; the
 //! text a message shows is written back once it shows it (`Source::showing`), and whom a plan
 //! edit notifies is worked out from it as before (`scheduler::edit_mentions`).
 //!
 //! `Live` sends the posts of the plan (with its buttons; pinned once it is out, `posted`) and
 //! every edit, through its own outbox (`live-outbox.json` next to `state.json`): an edit due
 //! while the homeserver is away goes out once it is back, also after a restart, and an edit
-//! never overtakes the one before it. A reminder is posted by the bot itself, as before.
+//! never overtakes the one before it. A reminder, a selector and a menu are posted by the bot
+//! itself, as before (they are known by their event, there is nothing to name them by before);
+//! their buttons go with `reaction::seed` and `live` is told what they show. An old menu that
+//! a newer one replaced says so in one last edit (kept in memory until it is out).
 //!
 //! At the start `Live` is told what each message shows ([`open`]): no edit goes out after a
 //! restart that would not have gone out before.
@@ -54,6 +60,19 @@ pub fn reminder(event: &str) -> String {
     format!("reminder:{event}")
 }
 
+/// The live message of the group selector `event`.
+pub fn selector(event: &str) -> String {
+    format!("selector:{event}")
+}
+
+/// The live message of the turn menu `event`.
+pub fn menu(event: &str) -> String {
+    format!("menu:{event}")
+}
+
+/// The live message of a help board (posted anew each time, never edited).
+pub const BOARD: &str = "board";
+
 fn week_key(year: i32, week: u32) -> String {
     format!("{year}-W{week:02}")
 }
@@ -77,7 +96,12 @@ pub struct Tracked {
     ctx: BotContext,
     client: Client,
     drafts: Arc<StdMutex<HashMap<(String, OwnedRoomId), Draft>>>,
+    /// Menus a newer one replaced, until their last edit is out: id → room, event, buttons.
+    retired: Arc<StdMutex<HashMap<String, Retired>>>,
 }
+
+/// A menu a newer one replaced: where it is and the buttons it has.
+type Retired = (OwnedRoomId, OwnedEventId, Vec<String>);
 
 impl Tracked {
     fn draft(&self, id: &str, room: &RoomId, draft: Draft) {
@@ -129,6 +153,48 @@ impl Tracked {
         Some(View::new(message).buttons(&scheduler::REMINDER_BUTTONS))
     }
 
+    async fn render_selector(&self, id: &str, room: &Room, event: &str) -> Option<View> {
+        let (user, text, buttons) = {
+            let state = self.ctx.state.lock().await;
+            let selector = state.group_selectors.get(event)?;
+            let text = crate::onboarding::selector_text(&state, selector);
+            (selector.user_id.clone(), text, selector.group_ids.len())
+        };
+        // In a private chat only while it is one (`private`), as before every edit there.
+        if room.room_id() != self.ctx.room_id {
+            let user = mxbot_common::matrix_sdk::ruma::OwnedUserId::try_from(user).ok()?;
+            if !crate::private::authorized(&self.ctx, room, &user).await {
+                return None;
+            }
+        }
+        let numbers = &crate::onboarding::NUMBERS[..buttons.min(crate::onboarding::NUMBERS.len())];
+        let view = View::new(crate::format::message(&text)).buttons(numbers);
+        self.draft(id, room.room_id(), Draft::Text(text));
+        Some(view)
+    }
+
+    async fn render_menu(&self, id: &str, room: &Room, event: &str) -> Option<View> {
+        let retired = self.retired.lock().expect("retired").get(id).cloned();
+        if let Some((_, _, buttons)) = retired {
+            return Some(
+                View::new(crate::format::message(crate::turn_menu::REPLACED)).buttons(&buttons),
+            );
+        }
+        let (text, buttons) = {
+            let state = self.ctx.state.lock().await;
+            let menu = state.turn_menus.get(event)?;
+            let in_cleaning_room = menu.room_id == self.ctx.room_id.as_str();
+            let text =
+                crate::turn_menu::menu_text(&state, menu, in_cleaning_room, crate::state::today());
+            (text, crate::turn_menu::buttons(menu))
+        };
+        let names =
+            crate::names::labels(&self.ctx, room, &crate::format::extract_mxids(&text)).await;
+        let view = View::new(crate::format::named(&text, &names)).buttons(&buttons);
+        self.draft(id, room.room_id(), Draft::Text(text));
+        Some(view)
+    }
+
     /// `event` (the plan of `week`) shows `plan`: kept as the week's plan, unless it is
     /// already.
     async fn plan_shows(&self, week: (i32, u32), event: &EventId, plan: &PlanMessage) {
@@ -165,7 +231,15 @@ fn reminder_now(ctx: &BotContext, state: &State, event: &str) -> Option<String> 
 /// The live messages in `state` (the cleaning room `house`, in `this_week`), and whether taps
 /// on them still count (read back after a restart or a gap): the plans and reminders of this
 /// week, and of last week while one of its turns is still open.
-pub(crate) fn shown_in(state: &State, house: &RoomId, this_week: (i32, u32)) -> Vec<Shown> {
+///
+/// Besides: every group selector (a tap on any of them counts), the turn menus that are still
+/// live (`turn_menu::live`, `today`) and the help boards.
+pub(crate) fn shown_in(
+    state: &State,
+    house: &RoomId,
+    this_week: (i32, u32),
+    today: chrono::NaiveDate,
+) -> Vec<Shown> {
     let mut shown = Vec::new();
     let taps = |shown: Shown, week: (i32, u32)| match reactions::taps_count(state, week, this_week)
     {
@@ -186,25 +260,80 @@ pub(crate) fn shown_in(state: &State, house: &RoomId, this_week: (i32, u32)) -> 
             ));
         }
     }
+    for (event, selector_of) in &state.group_selectors {
+        let room = match selector_of.room_id.as_str() {
+            "" => Some(house.to_owned()),
+            room => OwnedRoomId::try_from(room).ok(),
+        };
+        if let (Ok(event), Some(room)) = (OwnedEventId::try_from(event.as_str()), room) {
+            shown.push(Shown::new(selector(event.as_str()), &room, &event).taps());
+        }
+    }
+    for (event, m) in &state.turn_menus {
+        if let (Ok(event), Ok(room)) = (
+            OwnedEventId::try_from(event.as_str()),
+            OwnedRoomId::try_from(m.room_id.as_str()),
+        ) {
+            let shown_menu = Shown::new(menu(event.as_str()), &room, &event);
+            shown.push(match crate::turn_menu::live(state, m, today) {
+                true => shown_menu.taps(),
+                false => shown_menu,
+            });
+        }
+    }
+    for event in &state.help_boards {
+        if let Ok(event) = OwnedEventId::try_from(event.as_str()) {
+            shown.push(Shown::new(BOARD, house, &event).taps());
+        }
+    }
     shown
 }
 
 impl Source for Tracked {
     async fn shown(&self) -> Vec<Shown> {
-        let state = self.ctx.state.lock().await;
-        shown_in(&state, &self.ctx.room_id, crate::state::current_iso_week())
+        let mut shown = {
+            let state = self.ctx.state.lock().await;
+            shown_in(
+                &state,
+                &self.ctx.room_id,
+                crate::state::current_iso_week(),
+                crate::state::today(),
+            )
+        };
+        let retired = self.retired.lock().expect("retired");
+        for (id, (room, event, _)) in retired.iter() {
+            shown.push(Shown::new(id.clone(), room, event));
+        }
+        shown
     }
 
     async fn render(&self, id: &str, room_id: &RoomId, _purpose: Purpose) -> Option<View> {
         let room = self.ctx_room(room_id)?;
+        if id == BOARD {
+            let buttons = crate::help_board::BUTTONS.map(|(emoji, _)| emoji);
+            return Some(
+                View::new(crate::format::message(&crate::help_board::board_text()))
+                    .buttons(&buttons),
+            );
+        }
         match id.split_once(':')? {
             ("plan", key) => Some(self.render_plan(id, &room, parse_week(key)?).await),
             ("reminder", event) => self.render_reminder(id, &room, event).await,
+            ("selector", event) => self.render_selector(id, &room, event).await,
+            ("menu", event) => self.render_menu(id, &room, event).await,
             _ => None,
         }
     }
 
     async fn posted(&self, id: &str, room_id: &RoomId, event: &EventId) {
+        if id == BOARD {
+            let mut state = self.ctx.state.lock().await;
+            state.help_boards.insert(event.to_string());
+            if let Err(e) = state.save(&self.ctx.state_path).await {
+                warn!("Failed to save a help board: {e}");
+            }
+            return;
+        }
         if let Some(("plan", key)) = id.split_once(':') {
             let (Some(week), Some(Draft::Plan(plan))) = (parse_week(key), self.taken(id, room_id))
             else {
@@ -218,6 +347,10 @@ impl Source for Tracked {
     }
 
     async fn showing(&self, id: &str, room_id: &RoomId, event: &EventId, _complete: bool) {
+        // a replaced menu's last edit is out
+        if self.retired.lock().expect("retired").remove(id).is_some() {
+            return;
+        }
         let Some(draft) = self.taken(id, room_id) else {
             return;
         };
@@ -235,6 +368,26 @@ impl Source for Tracked {
                 }
                 if let Err(e) = state.save(&self.ctx.state_path).await {
                     warn!("Failed to save an updated reminder: {e}");
+                }
+            }
+            (Some(("selector", _)), Draft::Text(text)) => {
+                let mut state = self.ctx.state.lock().await;
+                match state.group_selectors.get_mut(event.as_str()) {
+                    Some(s) if s.rendered != text => s.rendered = text,
+                    _ => return,
+                }
+                if let Err(e) = state.save(&self.ctx.state_path).await {
+                    warn!("Failed to save a refreshed group selector: {e}");
+                }
+            }
+            (Some(("menu", _)), Draft::Text(text)) => {
+                let mut state = self.ctx.state.lock().await;
+                match state.turn_menus.get_mut(event.as_str()) {
+                    Some(m) if m.rendered != text => m.rendered = text,
+                    _ => return,
+                }
+                if let Err(e) = state.save(&self.ctx.state_path).await {
+                    warn!("Failed to save an updated turn menu: {e}");
                 }
             }
             _ => {}
@@ -269,6 +422,7 @@ pub async fn open(
         ctx: ctx.clone(),
         client: client.clone(),
         drafts: Arc::default(),
+        retired: Arc::default(),
     };
     let live = Live::new(client.clone(), tracked, outbox);
     if ctx.live.set(live.clone()).is_err() {
@@ -309,6 +463,62 @@ async fn know_shown(ctx: &BotContext, live: &Messages, client: &Client) {
     for (event, text) in plans.into_iter().chain(reminders) {
         let message = scheduler::mention_message(ctx, &text, &[], &house).await;
         live.know_shown(house.room_id(), &event, &message);
+    }
+    let (selectors, menus) = {
+        let state = ctx.state.lock().await;
+        let shown = |room: &str, event: &str, text: &str| {
+            let room = match room {
+                "" => ctx.room_id.clone(),
+                room => OwnedRoomId::try_from(room).ok()?,
+            };
+            (!text.is_empty()).then_some(())?;
+            Some((room, OwnedEventId::try_from(event).ok()?, text.to_owned()))
+        };
+        let selectors: Vec<_> = state
+            .group_selectors
+            .iter()
+            .filter_map(|(event, s)| shown(&s.room_id, event, &s.rendered))
+            .collect();
+        let menus: Vec<_> = state
+            .turn_menus
+            .iter()
+            .filter_map(|(event, m)| shown(&m.room_id, event, &m.rendered))
+            .collect();
+        (selectors, menus)
+    };
+    for (room, event, text) in selectors {
+        live.know_shown(&room, &event, &crate::format::message(&text));
+    }
+    for (room_id, event, text) in menus {
+        let Some(room) = client.get_room(&room_id) else {
+            continue;
+        };
+        let names = crate::names::labels(ctx, &room, &crate::format::extract_mxids(&text)).await;
+        live.know_shown(&room_id, &event, &crate::format::named(&text, &names));
+    }
+}
+
+/// The menu `event` in `room` was replaced by a newer one: it says so in one last edit, its
+/// `buttons` as they are.
+pub async fn retire_menu(ctx: &BotContext, room: &RoomId, event: &EventId, buttons: Vec<String>) {
+    let Some(live) = messages(ctx) else {
+        return;
+    };
+    let id = menu(event.as_str());
+    live.source()
+        .retired
+        .lock()
+        .expect("retired")
+        .insert(id.clone(), (room.to_owned(), event.to_owned(), buttons));
+    if let Err(e) = live.update(&id, room).await {
+        warn!("Failed to retire an old turn menu: {e:#}");
+    }
+}
+
+/// `event` in `room` is gone (the bot redacted it): nothing of it is kept.
+pub fn forget(ctx: &BotContext, room: &RoomId, event: &EventId) {
+    if let Some(live) = ctx.live.get() {
+        live.forget(room, event);
     }
 }
 

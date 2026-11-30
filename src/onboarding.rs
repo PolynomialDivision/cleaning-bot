@@ -26,11 +26,7 @@ use mxbot_common::matrix_sdk::{
     ruma::{OwnedEventId, OwnedUserId, RoomId},
     Room,
 };
-use mxbot_common::{
-    format::{Message, Notify},
-    reaction,
-    send::SendKey,
-};
+use mxbot_common::{format::Message, reaction, send::SendKey};
 
 use crate::{
     analytics::DomainEvent,
@@ -535,13 +531,10 @@ pub async fn post_selector(
         state.group_selectors.insert(event_id.to_string(), selector);
         state.save(&ctx.state_path).await?;
     }
-    let keys = &NUMBERS[..numbers];
-    let sent = reaction::buttons(room, &event_id, keys, &key.part("buttons")).await;
-    for (number, result) in keys.iter().zip(sent) {
-        if let Err(e) = result {
-            tracing::warn!("Failed to seed {number} on a group selector: {e}");
-        }
-    }
+    // Its numbers under keys of its own (sent again under the same key, none twice); from now
+    // on it is edited as a live message (`tracked`).
+    let placed = reaction::seed(room, &event_id, &NUMBERS[..numbers], &key.part("buttons")).await;
+    crate::tracked::posted_by_the_bot(ctx, room.room_id(), &event_id, &content, placed);
     Ok(())
 }
 
@@ -558,9 +551,10 @@ fn selector_message(text: &str) -> Message {
 }
 
 /// The edit of selector `id` to `text`: pings nobody (the one welcomed neither: the selector
-/// itself told them).
+/// itself told them). (What `tracked` sends, pinned in the tests.)
+#[cfg(test)]
 fn selector_edit(id: &OwnedEventId, text: &str) -> Message {
-    format::message(text).edit(id, Notify::Nobody)
+    format::message(text).edit(id, mxbot_common::format::Notify::Nobody)
 }
 
 /// Take a tap's reaction away once it is saved, so the number can be
@@ -613,9 +607,10 @@ pub async fn refresh_all_selectors(ctx: &BotContext, client: &mxbot_common::matr
 
 /// Edit every selector whose text no longer matches the state, after a
 /// tap, any membership command, and on startup. Unchanged ones are left
-/// alone; an edit never notifies anyone again.
+/// alone; an edit never notifies anyone again. One in a private chat only while it is one
+/// (`tracked`, `private`).
 pub async fn refresh_selectors(ctx: &BotContext, room: &Room) {
-    let stale: Vec<(String, GroupSelector, String)> = {
+    let stale: Vec<String> = {
         let state = ctx.state.lock().await;
         if !state
             .group_selectors
@@ -629,37 +624,12 @@ pub async fn refresh_selectors(ctx: &BotContext, room: &Room) {
             .group_selectors
             .iter()
             .filter(|(_, s)| in_room(s, room.room_id(), ctx))
-            .filter_map(|(id, s)| {
-                let text = selector_text_with(&state, s, &schedule);
-                (text != s.rendered).then(|| (id.clone(), s.clone(), text))
-            })
+            .filter(|(_, s)| selector_text_with(&state, s, &schedule) != s.rendered)
+            .map(|(id, _)| id.clone())
             .collect()
     };
-    for (id, selector, text) in stale {
-        if room.room_id() != ctx.room_id {
-            let Ok(user) = OwnedUserId::try_from(selector.user_id.as_str()) else {
-                continue;
-            };
-            if !crate::private::authorized(ctx, room, &user).await {
-                continue;
-            }
-        }
-        let Ok(event_id) = OwnedEventId::try_from(id.as_str()) else {
-            continue;
-        };
-        let edit = selector_edit(&event_id, &text);
-        match mxbot_common::send::post(room, &edit, &SendKey::fresh()).await {
-            Ok(_) => {
-                let mut state = ctx.state.lock().await;
-                if let Some(s) = state.group_selectors.get_mut(&id) {
-                    s.rendered = text;
-                }
-                if let Err(e) = state.save(&ctx.state_path).await {
-                    tracing::error!("Failed to save a refreshed group selector: {e}");
-                }
-            }
-            Err(e) => tracing::warn!("Failed to refresh group selector {id}: {e}"),
-        }
+    for id in stale {
+        crate::tracked::update(ctx, &crate::tracked::selector(&id), room.room_id()).await;
     }
 }
 

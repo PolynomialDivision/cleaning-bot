@@ -34,7 +34,7 @@
 use anyhow::Result;
 use chrono::NaiveDate;
 use mxbot_common::{
-    format::{Message, Notify},
+    format::Message,
     matrix_sdk::{
         ruma::{EventId, OwnedEventId, UserId},
         Client, Room,
@@ -592,7 +592,7 @@ pub async fn post_take(
 }
 
 /// What an old menu says once a newer one replaced it.
-const REPLACED: &str = "⌛ Replaced by a newer menu.";
+pub(crate) const REPLACED: &str = "⌛ Replaced by a newer menu.";
 /// A take menu's feedback once the turn is taken. In the cleaning room the
 /// menu then goes away: the pinned plan shows the new holder.
 const TAKEN: &str = "✅ It's yours. Thanks! 💛";
@@ -619,9 +619,9 @@ pub async fn post_menu(
     let names = crate::names::labels(ctx, room, &format::extract_mxids(&text)).await;
     let content = menu_message(&text, &names, relation);
     let event_id = mxbot_common::send::post(room, &content, key).await?;
-    let buttons = menu.turns.len();
+    let keys = buttons(&menu);
     let kind = menu.kind;
-    let replaced: Vec<(String, String)> = {
+    let replaced: Vec<(String, String, Vec<String>)> = {
         let mut state = ctx.state.lock().await;
         // Only the latest menu per person and kind stays live.
         let replaced = state
@@ -630,7 +630,7 @@ pub async fn post_menu(
             .filter(|(id, m)| {
                 m.user_id == menu.user_id && m.kind == kind && **id != event_id.as_str()
             })
-            .map(|(id, m)| (id.clone(), m.room_id.clone()))
+            .map(|(id, m)| (id.clone(), m.room_id.clone(), buttons(m)))
             .collect();
         state
             .turn_menus
@@ -639,34 +639,36 @@ pub async fn post_menu(
         state.save(&ctx.state_path).await?;
         replaced
     };
-    // An old menu's buttons do nothing any more: it says so.
-    for (id, room_id) in replaced {
-        let (Ok(id), Some(old_room)) = (
+    // An old menu's buttons do nothing any more: it says so, in one last edit (`tracked`).
+    for (id, room_id, old_buttons) in replaced {
+        let (Ok(id), Ok(old_room)) = (
             id.parse::<OwnedEventId>(),
-            room_id
-                .parse::<mxbot_common::matrix_sdk::ruma::OwnedRoomId>()
-                .ok()
-                .and_then(|r| room.client().get_room(&r)),
+            room_id.parse::<mxbot_common::matrix_sdk::ruma::OwnedRoomId>(),
         ) else {
             continue;
         };
-        let edit = retired_message(&id);
-        if let Err(e) = mxbot_common::send::post(&old_room, &edit, &SendKey::fresh()).await {
-            tracing::warn!("Failed to retire an old turn menu: {e}");
+        if room.client().get_room(&old_room).is_some() {
+            crate::tracked::retire_menu(ctx, &old_room, &id, old_buttons).await;
         }
     }
-    let actions: &[&str] = match kind {
+    // Its buttons under keys of its own (sent again under the same key, none twice); from now on
+    // it is edited as a live message (`tracked`).
+    let placed = mxbot_common::reaction::seed(room, &event_id, &keys, &key.part("buttons")).await;
+    crate::tracked::posted_by_the_bot(ctx, room.room_id(), &event_id, &content, placed);
+    Ok(())
+}
+
+/// The buttons under `menu`: a number per turn, then 🔄 and 🆘 (✅ in a take menu).
+pub(crate) fn buttons(menu: &TurnMenu) -> Vec<String> {
+    let actions: &[&str] = match menu.kind {
         MenuKind::Mine => &[trades::SWAP, trades::ASK],
         MenuKind::Take => &[CONFIRM],
     };
-    let keys: Vec<&str> = NUMBERS[..buttons].iter().chain(actions).copied().collect();
-    let sent = mxbot_common::reaction::buttons(room, &event_id, &keys, &key.part("buttons")).await;
-    for (key, result) in keys.iter().zip(sent) {
-        if let Err(e) = result {
-            tracing::warn!("Failed to seed {key} on a turn menu: {e}");
-        }
-    }
-    Ok(())
+    NUMBERS[..menu.turns.len().min(NUMBERS.len())]
+        .iter()
+        .chain(actions)
+        .map(|key| (*key).to_owned())
+        .collect()
 }
 
 /// A menu's `text` with its pills named by `names`, as `relation` (if given): it pings who it
@@ -683,18 +685,22 @@ fn menu_message(
     }
 }
 
-/// The edit of an old menu `id` once a newer one replaced it: pings nobody.
+/// The edit of an old menu `id` once a newer one replaced it: pings nobody. (What `tracked`
+/// sends, pinned in the tests.)
+#[cfg(test)]
 fn retired_message(id: &EventId) -> Message {
-    format::message(REPLACED).edit(id, Notify::Nobody)
+    format::message(REPLACED).edit(id, mxbot_common::format::Notify::Nobody)
 }
 
-/// The edit of menu `id` to what it shows now (`text`): pings nobody.
+/// The edit of menu `id` to what it shows now (`text`): pings nobody. (What `tracked` sends,
+/// pinned in the tests.)
+#[cfg(test)]
 fn refreshed_message(
     id: &EventId,
     text: &str,
     names: &std::collections::HashMap<String, String>,
 ) -> Message {
-    format::named(text, names).edit(id, Notify::Nobody)
+    format::named(text, names).edit(id, mxbot_common::format::Notify::Nobody)
 }
 
 /// What follows a takeover from a menu, once the state is saved.
@@ -897,6 +903,7 @@ pub async fn on_reaction(
                 {
                     tracing::warn!("Failed to remove a used take menu: {e}");
                 }
+                crate::tracked::forget(ctx, room.room_id(), &id);
             }
             Err(e) => tracing::warn!("A take menu with a bad event ID {reacted_to}: {e}"),
         }
@@ -906,45 +913,26 @@ pub async fn on_reaction(
     true
 }
 
-/// Bring every live menu up to date; the edits notify nobody.
-pub async fn refresh_all(ctx: &BotContext, client: &Client) {
+/// Bring every live menu up to date (those whose text changed); the edits notify nobody.
+pub async fn refresh_all(ctx: &BotContext, _client: &Client) {
     let today = crate::state::today();
-    let stale: Vec<(String, String, String)> = {
+    let stale: Vec<(String, String)> = {
         let state = ctx.state.lock().await;
         state
             .turn_menus
             .iter()
-            .filter_map(|(id, menu)| {
+            .filter(|(_, menu)| {
                 let in_cleaning_room = menu.room_id == ctx.room_id.as_str();
-                let text = menu_text(&state, menu, in_cleaning_room, today);
-                (text != menu.rendered).then(|| (id.clone(), menu.room_id.clone(), text))
+                menu_text(&state, menu, in_cleaning_room, today) != menu.rendered
             })
+            .map(|(id, menu)| (id.clone(), menu.room_id.clone()))
             .collect()
     };
-    for (id, room_id, text) in stale {
-        let (Ok(event_id), Ok(room_id)) = (
-            id.parse::<OwnedEventId>(),
-            room_id.parse::<mxbot_common::matrix_sdk::ruma::OwnedRoomId>(),
-        ) else {
+    for (id, room_id) in stale {
+        let Ok(room_id) = room_id.parse::<mxbot_common::matrix_sdk::ruma::OwnedRoomId>() else {
             continue;
         };
-        let Some(room) = client.get_room(&room_id) else {
-            continue;
-        };
-        let names = crate::names::labels(ctx, &room, &format::extract_mxids(&text)).await;
-        let edit = refreshed_message(&event_id, &text, &names);
-        match mxbot_common::send::post(&room, &edit, &SendKey::fresh()).await {
-            Ok(_) => {
-                let mut state = ctx.state.lock().await;
-                if let Some(menu) = state.turn_menus.get_mut(&id) {
-                    menu.rendered = text;
-                }
-                if let Err(e) = state.save(&ctx.state_path).await {
-                    tracing::warn!("Failed to save an updated turn menu: {e}");
-                }
-            }
-            Err(e) => tracing::warn!("Failed to update a turn menu: {e}"),
-        }
+        crate::tracked::update(ctx, &crate::tracked::menu(&id), &room_id).await;
     }
 }
 
