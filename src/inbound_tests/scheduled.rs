@@ -258,6 +258,46 @@ async fn the_reminders_go_out_on_their_days_from_their_time_once() {
     assert_eq!(kinds(&b.said().await), ["🧹 Week 13"]);
 }
 
+/// A turn that is done when its reminder is due, and open again later that day (the ✅ taken
+/// back): reminded then, once.
+#[tokio::test]
+async fn a_turn_open_again_later_that_day_is_reminded_then() {
+    let mut b = cleaning_bot().await;
+    b.in_berlin("").await;
+    let mut s = b.scheduler();
+    at(&mut s, "2027-03-22T08:00:00Z").await;
+    assert_eq!(kinds(&b.said().await), ["🧹 Week 12"]);
+    let carol = b.state().await.persons[2].id.clone();
+    b.ctx
+        .state
+        .lock()
+        .await
+        .completions
+        .push(crate::state::Completion {
+            completed_on: None,
+            group_id: BATH.into(),
+            slot_id: None,
+            completed_by_id: carol,
+            responsible_person_ids: vec![],
+            iso_year: 2027,
+            iso_week: 12,
+            shift: 1,
+            completed_at: utc("2027-03-25T07:00:00Z"),
+            skipped: false,
+        });
+    // Thursday 09:00: Carol's shift is done, nothing to remind
+    at(&mut s, "2027-03-25T08:00:00Z").await;
+    assert_eq!(b.said().await, Vec::<String>::new());
+    // taken back: reminded at the next look, once
+    b.ctx.state.lock().await.completions.clear();
+    at(&mut s, "2027-03-25T09:00:00Z").await;
+    let posts = b.said().await;
+    assert_eq!(kinds(&posts), ["🔔"]);
+    assert_eq!(names(&posts[0]), ["carol"]);
+    at(&mut s, "2027-03-25T10:00:00Z").await;
+    assert_eq!(b.said().await, Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn missed_reminders_are_caught_up_that_day_and_the_last_one_of_a_week_the_day_after() {
     let mut b = cleaning_bot().await;
