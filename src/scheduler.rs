@@ -173,7 +173,7 @@ async fn edit_plan(ctx: &BotContext, room: &Room, year: i32, week: u32) {
 }
 
 /// The groups in the plan of `year`/`week`.
-fn plan_groups(state: &crate::state::State, year: i32, week: u32) -> Vec<CleaningGroup> {
+pub(crate) fn plan_groups(state: &crate::state::State, year: i32, week: u32) -> Vec<CleaningGroup> {
     state
         .cleaning_groups
         .iter()
@@ -277,7 +277,7 @@ fn record_shown(state: &mut crate::state::State, shown: &[ShownSlot], today: chr
     }
 }
 
-async fn tick(ctx: &BotContext, client: &Client) -> anyhow::Result<()> {
+pub(crate) async fn tick(ctx: &BotContext, client: &Client) -> anyhow::Result<()> {
     let _operation = ctx.operations.lock().await;
     let local_now = chrono::Utc::now().with_timezone(&ctx.config.schedule.timezone);
     let local_weekday = local_now.weekday().num_days_from_monday() as u8;

@@ -1432,3 +1432,521 @@ async fn a_give_away_on_the_plan_with_two_turns_handed_over_twice_posts_one_menu
     assert_eq!(menus.len(), 1, "{first:?}");
     assert_eq!(count(&first, "house say "), 1, "{first:?}");
 }
+
+// ── Live messages: the plan, reminders, selectors, menus, the help board ─────────────────
+//
+// What the bot's messages that it edits in place do, starting from `state.json` as the image
+// before left it: an edit of the same event (no new post, no buttons again) only when what it
+// shows changes, notifying whom it did; after a restart the same. And how the plan, a board
+// and a menu are posted with their buttons, and what the start-up check does with the plan.
+
+/// `sent` as an edit: its target, its `m.mentions` and those of its new content.
+fn edit_of(sent: &Sent) -> (String, Value, Value) {
+    assert_eq!(sent.rel_type(), Some("m.replace"), "{sent:?}");
+    (
+        sent.relates_to().unwrap_or_default().to_owned(),
+        sent.content["m.mentions"].clone(),
+        sent.content["m.new_content"]["m.mentions"].clone(),
+    )
+}
+
+/// The reactions among `sent`, as `target key`.
+fn buttons_of(sent: &[Sent]) -> Vec<String> {
+    sent.iter()
+        .filter(|s| s.event_type == "m.reaction")
+        .map(|s| {
+            format!(
+                "{} {}",
+                s.relates_to().unwrap_or_default(),
+                s.key().unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+impl Bench {
+    fn house(&self) -> mxbot_common::matrix_sdk::Room {
+        self.bot.client.get_room(room(HOUSE)).unwrap()
+    }
+
+    /// This week's plan as the image before left it: `PLAN`, with the text it shows.
+    async fn plan_as_left(&self) {
+        let mut st = self.ctx.state.lock().await;
+        let (year, week) = state::current_iso_week();
+        let groups = crate::scheduler::plan_groups(&st, year, week);
+        let text = crate::scheduler::render_weekly_plan(&st, year, week, &groups).text;
+        let week_key = format!("{year}-W{week:02}");
+        st.weekly_plan_canonical
+            .insert(week_key.clone(), PLAN.into());
+        st.weekly_plan_rendered.insert(week_key, text);
+        drop(st);
+        self.reminder_as_left().await;
+    }
+
+    /// `REMINDER` as the image before left it: with the text it shows.
+    async fn reminder_as_left(&self) {
+        let mut st = self.ctx.state.lock().await;
+        let (year, week) = state::current_iso_week();
+        let link = st
+            .weekly_plan_canonical
+            .get(&format!("{year}-W{week:02}"))
+            .map(|plan| crate::scheduler::permalink(HOUSE, plan, Some("example.org")));
+        let turns = st.reminder_messages[REMINDER].turns.clone();
+        let (text, _) = crate::scheduler::reminder_text(
+            &st,
+            ReminderNote::StartsToday,
+            (year, week),
+            &turns,
+            link.as_deref(),
+            None,
+        )
+        .unwrap();
+        st.reminder_messages.get_mut(REMINDER).unwrap().rendered = text;
+    }
+
+    /// The plan (and the week's reminders and menus) brought up to date, as after a change.
+    async fn refresh_plan(&self) {
+        let (year, week) = state::current_iso_week();
+        crate::scheduler::refresh_pinned_plan(&self.ctx, &self.house(), year, week).await;
+    }
+
+    /// The message this week's plan is to show now, as the bot sends it.
+    async fn plan_content(&self) -> Value {
+        let (year, week) = state::current_iso_week();
+        let plan = {
+            let st = self.ctx.state.lock().await;
+            let groups = crate::scheduler::plan_groups(&st, year, week);
+            crate::scheduler::render_weekly_plan(&st, year, week, &groups)
+        };
+        crate::scheduler::mention_message(&self.ctx, &plan.text, &plan.mxids, &self.house())
+            .await
+            .to_json(None)
+    }
+
+    /// The server shows `content` for the plan `PLAN` (`None`: it is not there).
+    async fn serves_plan(&self, content: Option<Value>) {
+        let response = match content {
+            Some(content) => wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "type": "m.room.message", "event_id": PLAN, "sender": BOT_USER,
+                "room_id": HOUSE, "origin_server_ts": minutes_ago(60), "content": content,
+            })),
+            None => wiremock::ResponseTemplate::new(404)
+                .set_body_json(json!({"errcode": "M_NOT_FOUND", "error": "gone"})),
+        };
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/_matrix/client/v3/rooms/{HOUSE}/event/{PLAN}"
+            )))
+            .respond_with(response)
+            .mount(self.server.server().server())
+            .await;
+    }
+
+    /// Carol, a resident new to the plan, holds this week's turn of a new group, Kitchen.
+    async fn carol_in_the_kitchen(&self) {
+        let mut st = self.ctx.state.lock().await;
+        let carol = Person::new_matrix(CAROL);
+        let mut kitchen = CleaningGroup::new("Kitchen");
+        kitchen.member_ids = vec![carol.id.clone()];
+        st.persons.push(carol.clone());
+        st.cleaning_groups.push(kitchen.clone());
+        let (year, week) = state::current_iso_week();
+        st.apply_event(DomainEvent::SlotAssigned {
+            group_id: kitchen.id.clone(),
+            slot_index: 0,
+            iso_year: year,
+            iso_week: week,
+            shift: 0,
+            person_id: Some(carol.id.clone()),
+            source: AssignmentSource::RoundRobin,
+            actor_id: None,
+            previous_person_id: None,
+        })
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_plan_is_edited_in_place_when_it_changes_and_notifies_only_who_is_new() {
+    let mut b = cleaning_bot().await;
+    b.plan_as_left().await;
+    b.sends().await;
+
+    // nothing changed: no edit, also after a restart
+    b.refresh_plan().await;
+    b.restart().await;
+    b.refresh_plan().await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    // Alice's ✅ on the plan: the week's reminder, then the plan, edited, ping nobody new
+    b.deliver(HOUSE, vec![reaction("$alice-done", ALICE, PLAN, "✅")])
+        .await;
+    let sent = b.sent().await;
+    assert_eq!(
+        sent.len(),
+        2,
+        "{:?}",
+        sent.iter().map(describe).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        edit_of(&sent[0]),
+        (REMINDER.to_owned(), json!({}), json!({}))
+    );
+    assert_eq!(
+        edit_of(&sent[1]),
+        (
+            PLAN.to_owned(),
+            json!({}),
+            json!({"user_ids": [ALICE, BOB]})
+        )
+    );
+    let shown = sent[1].content["m.new_content"]["body"].as_str().unwrap();
+    assert!(shown.contains("✨ All done"), "{shown}");
+
+    // Carol new on it: pinged by the edit, nobody else
+    b.carol_in_the_kitchen().await;
+    b.refresh_plan().await;
+    let sent = b.sent().await;
+    assert_eq!(
+        sent.len(),
+        1,
+        "{:?}",
+        sent.iter().map(describe).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        edit_of(&sent[0]),
+        (
+            PLAN.to_owned(),
+            json!({"user_ids": [CAROL]}),
+            json!({"user_ids": [ALICE, BOB, CAROL]})
+        )
+    );
+
+    // after a restart: the same message, nothing again
+    b.restart().await;
+    b.refresh_plan().await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+    let st = b.state().await;
+    let (year, week) = state::current_iso_week();
+    assert_eq!(
+        st.weekly_plan_canonical[&format!("{year}-W{week:02}")],
+        PLAN
+    );
+}
+
+#[tokio::test]
+async fn a_reminder_is_edited_in_place_when_it_changes_and_notifies_nobody() {
+    let mut b = cleaning_bot().await;
+    b.reminder_as_left().await;
+    b.sends().await;
+    b.refresh_plan().await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    // Alice's ✅: the reminder says so, pinging nobody
+    b.deliver(HOUSE, vec![reaction("$alice-done", ALICE, REMINDER, "✅")])
+        .await;
+    let sent = b.sent().await;
+    assert_eq!(
+        sent.len(),
+        1,
+        "{:?}",
+        sent.iter().map(describe).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        edit_of(&sent[0]),
+        (REMINDER.to_owned(), json!({}), json!({}))
+    );
+    let shown = sent[0].content["m.new_content"]["body"].as_str().unwrap();
+    assert!(shown.starts_with("✨ All done. Thanks!"), "{shown}");
+
+    // a restart: nothing; taking it back: the reminder as it was
+    b.restart().await;
+    b.refresh_plan().await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+    b.deliver(HOUSE, vec![redaction("$undo", ALICE, "$alice-done", false)])
+        .await;
+    let sent = b.sent().await;
+    assert_eq!(
+        sent.len(),
+        1,
+        "{:?}",
+        sent.iter().map(describe).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        edit_of(&sent[0]),
+        (REMINDER.to_owned(), json!({}), json!({}))
+    );
+}
+
+#[tokio::test]
+async fn a_group_selector_is_edited_in_place_by_a_tap_and_notifies_nobody() {
+    let mut b = cleaning_bot().await;
+    b.plan_as_left().await;
+    {
+        let mut st = b.ctx.state.lock().await;
+        let mut selector = crate::onboarding::new_selector(&st, ALICE, false);
+        selector.room_id = HOUSE.into();
+        selector.rendered = crate::onboarding::selector_text(&st, &selector);
+        st.group_selectors.insert("$selector".into(), selector);
+    }
+    b.sends().await;
+    crate::onboarding::refresh_all_selectors(&b.ctx, &b.bot.client).await;
+    b.restart().await;
+    crate::onboarding::refresh_all_selectors(&b.ctx, &b.bot.client).await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    // Alice taps 1️⃣ (she is in Floor, with a turn): asked to confirm, in the selector
+    b.deliver(HOUSE, vec![reaction("$one", ALICE, "$selector", "1️⃣")])
+        .await;
+    let sent = b.sent().await;
+    assert_eq!(
+        sent.len(),
+        1,
+        "{:?}",
+        sent.iter().map(describe).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        edit_of(&sent[0]),
+        ("$selector".to_owned(), json!({}), json!({}))
+    );
+    let rendered = b.state().await.group_selectors["$selector"]
+        .rendered
+        .clone();
+    assert_eq!(
+        sent[0].content["m.new_content"]["body"].as_str(),
+        Some(
+            crate::format::message(&rendered).to_json(None)["body"]
+                .as_str()
+                .unwrap()
+        )
+    );
+
+    // after a restart: nothing
+    b.restart().await;
+    crate::onboarding::refresh_all_selectors(&b.ctx, &b.bot.client).await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_turn_menu_is_edited_in_place_and_a_replaced_one_says_so() {
+    let mut b = cleaning_bot().await;
+    b.plan_as_left().await;
+    {
+        let mut st = b.ctx.state.lock().await;
+        let mut menu = crate::turn_menu::new_menu(&st, ALICE, HOUSE, 3).unwrap();
+        menu.rendered = crate::turn_menu::menu_text(&st, &menu, true, state::today());
+        st.turn_menus.insert("$menu".into(), menu);
+    }
+    b.sends().await;
+    crate::turn_menu::refresh_all(&b.ctx, &b.bot.client).await;
+    b.restart().await;
+    crate::turn_menu::refresh_all(&b.ctx, &b.bot.client).await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    // Alice picks 1️⃣: the menu, edited, pings nobody
+    b.deliver(HOUSE, vec![reaction("$pick", ALICE, "$menu", "1️⃣")])
+        .await;
+    let sent = b.sent().await;
+    assert_eq!(
+        sent.len(),
+        1,
+        "{:?}",
+        sent.iter().map(describe).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        edit_of(&sent[0]),
+        ("$menu".to_owned(), json!({}), json!({}))
+    );
+    b.restart().await;
+    crate::turn_menu::refresh_all(&b.ctx, &b.bot.client).await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    // !next: a new menu with its buttons; the old one says it was replaced
+    b.deliver(HOUSE, vec![text("$next", ALICE, "!next")]).await;
+    let sent = b.sent().await;
+    let lines: Vec<String> = sent.iter().map(describe).collect();
+    let menu = b
+        .state()
+        .await
+        .turn_menus
+        .keys()
+        .find(|id| *id != "$menu")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        count(&lines, "house say 📅 Your next turns"),
+        1,
+        "{lines:?}"
+    );
+    let turns = b.state().await.turn_menus[&menu].turns.len();
+    let keys: Vec<String> = crate::onboarding::NUMBERS[..turns]
+        .iter()
+        .chain(&[crate::trades::SWAP, crate::trades::ASK])
+        .map(|key| format!("{menu} {key}"))
+        .collect();
+    assert_eq!(buttons_of(&sent), keys, "{lines:?}");
+    let retired: Vec<&Sent> = sent
+        .iter()
+        .filter(|s| s.rel_type() == Some("m.replace"))
+        .collect();
+    assert_eq!(retired.len(), 1, "{lines:?}");
+    assert_eq!(
+        edit_of(retired[0]),
+        ("$menu".to_owned(), json!({}), json!({}))
+    );
+    assert_eq!(
+        retired[0].content["m.new_content"]["body"],
+        "⌛ Replaced by a newer menu."
+    );
+    assert!(!b.state().await.turn_menus.contains_key("$menu"));
+}
+
+#[tokio::test]
+async fn a_help_board_is_posted_with_its_buttons_and_never_edited() {
+    let b = cleaning_bot().await;
+    b.sends().await;
+    b.deliver(HOUSE, vec![text("$post", ADMIN, "!help post")])
+        .await;
+    let sent = b.sent().await;
+    let lines: Vec<String> = sent.iter().map(describe).collect();
+    let boards: Vec<String> = b
+        .state()
+        .await
+        .help_boards
+        .iter()
+        .filter(|id| *id != BOARD)
+        .cloned()
+        .collect();
+    assert_eq!(boards.len(), 1, "{lines:?}");
+    let board = &boards[0];
+    assert_eq!(count(&lines, "house say "), 1, "{lines:?}");
+    assert!(sent[0].body().starts_with("🧹 Cleaning bot"), "{lines:?}");
+    assert_eq!(sent[0].content["m.mentions"], json!({}));
+    assert_eq!(
+        buttons_of(&sent),
+        crate::help_board::BUTTONS.map(|(emoji, _)| format!("{board} {emoji}")),
+    );
+
+    // a tap on it: an answer, the board as it is
+    b.deliver(HOUSE, vec![reaction("$plan-tap", ALICE, board, "📋")])
+        .await;
+    let sent = b.sent().await;
+    assert!(
+        sent.iter().all(|s| s.rel_type() != Some("m.replace")),
+        "{:?}",
+        sent.iter().map(describe).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        count(
+            &sent.iter().map(describe).collect::<Vec<_>>(),
+            "house say alice"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn the_start_up_check_leaves_the_plan_edits_it_or_posts_it_anew() {
+    // as it should be: nothing
+    let b = cleaning_bot().await;
+    b.plan_as_left().await;
+    b.serves_plan(Some(b.plan_content().await)).await;
+    b.sends().await;
+    crate::scheduler::reconcile_on_startup(&b.ctx, &b.bot.client).await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    // showing something else: edited in place, pinging nobody it showed
+    let b = cleaning_bot().await;
+    b.plan_as_left().await;
+    let mut stale = b.plan_content().await;
+    stale["body"] = json!("🧹 an old plan");
+    stale["formatted_body"] = json!("🧹 an old plan");
+    b.serves_plan(Some(stale)).await;
+    b.sends().await;
+    crate::scheduler::reconcile_on_startup(&b.ctx, &b.bot.client).await;
+    let sent = b.sent().await;
+    assert_eq!(
+        sent.len(),
+        1,
+        "{:?}",
+        sent.iter().map(describe).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        edit_of(&sent[0]),
+        (
+            PLAN.to_owned(),
+            json!({}),
+            json!({"user_ids": [ALICE, BOB]})
+        )
+    );
+
+    // gone: posted anew with its buttons and pinned
+    let b = cleaning_bot().await;
+    b.plan_as_left().await;
+    b.serves_plan(None).await;
+    b.sends().await;
+    crate::scheduler::reconcile_on_startup(&b.ctx, &b.bot.client).await;
+    let sent = b.sent().await;
+    let lines: Vec<String> = sent.iter().map(describe).collect();
+    assert_eq!(count(&lines, "house say 🧹"), 1, "{lines:?}");
+    let (year, week) = state::current_iso_week();
+    let plan = b.state().await.weekly_plan_canonical[&format!("{year}-W{week:02}")].clone();
+    assert_ne!(plan, PLAN);
+    assert_eq!(
+        buttons_of(&sent),
+        ["✅", "🆘", "🔄", "🙋"].map(|key| format!("{plan} {key}"))
+    );
+    assert_eq!(
+        sent[0].content["m.mentions"],
+        json!({"user_ids": [ALICE, BOB]})
+    );
+    assert!(!b
+        .server
+        .requests_to("m.room.pinned_events")
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn the_weekly_plan_is_posted_once_with_its_buttons_and_pinned() {
+    let mut b = cleaning_bot().await;
+    let config: Config = toml::from_str(&format!(
+        "{CONFIG}reminder_time = \"00:00\"\nreminder_weekday = 0\nfinal_reminder_weekday = 6\n"
+    ))
+    .unwrap();
+    b.ctx.config = Arc::new(config);
+    {
+        let mut st = b.ctx.state.lock().await;
+        st.weekly_plan_event_ids.clear();
+        st.reminder_messages.clear();
+    }
+    b.sends_by_transaction().await;
+    b.sends().await;
+    crate::scheduler::tick(&b.ctx, &b.bot.client).await.unwrap();
+    let sent = b.sent().await;
+    let lines: Vec<String> = sent.iter().map(describe).collect();
+    assert_eq!(count(&lines, "house say 🧹"), 1, "{lines:?}");
+    let (year, week) = state::current_iso_week();
+    let plan = b.state().await.weekly_plan_canonical[&format!("{year}-W{week:02}")].clone();
+    assert_eq!(plan, format!("$tx-weekly-{year}-{week}"));
+    assert_eq!(
+        buttons_of(&sent),
+        ["✅", "🆘", "🔄", "🙋"].map(|key| format!("{plan} {key}"))
+    );
+    assert_eq!(
+        sent[0].content["m.mentions"],
+        json!({"user_ids": [ALICE, BOB]})
+    );
+    assert!(!b
+        .server
+        .requests_to("m.room.pinned_events")
+        .await
+        .is_empty());
+    let transactions = b.transactions().await;
+
+    // the next round: nothing again
+    crate::scheduler::tick(&b.ctx, &b.bot.client).await.unwrap();
+    b.restart().await;
+    crate::scheduler::tick(&b.ctx, &b.bot.client).await.unwrap();
+    assert_eq!(b.transactions().await, transactions);
+}
