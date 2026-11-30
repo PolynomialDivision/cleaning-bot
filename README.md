@@ -677,7 +677,8 @@ All of this lives in `src/web.rs` and `src/web/`.
   place only when what they show changes, through their own outbox
   (`store/live-outbox.json`: which message in which room, never its text). An edit or a plan
   due while the homeserver is away goes out once it is back, also after a restart, and an
-  edit never overtakes the one before it. What each message shows stays in `state.json`
+  edit never overtakes the one before it; the same holds for posting a reminder (that day) and
+  a group selector or welcome. What each message shows stays in `state.json`
   (`rendered`); at the start the bot reads it from there, so a restart edits nothing that has
   not changed (a photo's answer, which keeps no text, sends its one edit under a transaction of
   its photo's). The plan is pinned once it is out. A selector in a private chat is only edited

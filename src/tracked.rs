@@ -17,12 +17,13 @@
 //! `Live` sends the posts of the plan (with its buttons; pinned once it is out, `posted`) and
 //! every edit, through its own outbox (`live-outbox.json` next to `state.json`): an edit due
 //! while the homeserver is away goes out once it is back, also after a restart, and an edit
-//! never overtakes the one before it. A reminder is posted by `Live` too, under a name that says
-//! what it is about ([`NewReminder`], in the outbox row only); once it is out it is kept under its
-//! event as before and edited as `reminder:<event>`. A selector, a menu, a request, a question,
-//! an early swap's note and a photo's answer are posted by the bot itself, as before (they are
-//! known by their event, there is nothing to name them by before); their buttons go with
-//! `reaction::seed` and `live` is told what they show. An old menu that
+//! never overtakes the one before it. A reminder and a group selector are posted by `Live` too,
+//! under a name that says what they are ([`NewReminder`], [`NewSelector`], in the outbox row
+//! only; a first welcome by the `pending_welcomes` entry it had before); once out they are kept
+//! under their event as before and edited as `reminder:<event>`, `selector:<event>`. A menu, a
+//! request, a question, an early swap's note and a photo's answer are posted by the bot itself,
+//! as before (what they show is made when they are asked for and is not in `state.json` before
+//! they are out); their buttons go with `reaction::seed` and `live` is told what they show. An old menu that
 //! a newer one replaced says so in one last edit (kept in memory until it is out).
 //!
 //! At the start `Live` is told what each message shows ([`open`]): no edit goes out after a
@@ -97,6 +98,29 @@ pub fn new_reminder(new: &NewReminder) -> String {
     )
 }
 
+/// A group selector to post that is not a first welcome: whose, whether with the welcome's
+/// intro, and the transaction it goes with. Made from the state when it goes out.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct NewSelector {
+    pub user: String,
+    pub welcome: bool,
+    pub txn: String,
+}
+
+/// The live message of the selector `new`, until it is out (then `selector:<event>`).
+pub fn new_selector(new: &NewSelector) -> String {
+    format!(
+        "selector-new:{}",
+        serde_json::to_string(new).expect("a selector serializes")
+    )
+}
+
+/// The live message of the first welcome waiting in `pending_welcomes` under `pending_key`
+/// (`<room>|<user>`), until it is out (then `selector:<event>`).
+pub fn welcome(pending_key: &str) -> String {
+    format!("welcome:{pending_key}")
+}
+
 /// The live message of the swap request `event`.
 pub fn request(event: &str) -> String {
     format!("request:{event}")
@@ -135,6 +159,7 @@ fn parse_week(key: &str) -> Option<(i32, u32)> {
 enum Draft {
     Plan(PlanMessage),
     Text(String),
+    Selector(crate::state::GroupSelector),
 }
 
 /// The bot's side of its live messages: where they are and what they show, from `state.json`.
@@ -242,6 +267,78 @@ impl Tracked {
         let view = View::new(crate::format::named(&text, &names)).buttons(&buttons);
         self.draft(id, room.room_id(), Draft::Text(text));
         Some(view)
+    }
+
+    /// The selector `id` (a first welcome or a new one) as it is now, if it is to go out.
+    fn selector_now(
+        &self,
+        state: &State,
+        id: &str,
+        room: &RoomId,
+    ) -> Option<crate::state::GroupSelector> {
+        match id.split_once(':')? {
+            ("welcome", pending_key) => state.pending_welcomes.get(pending_key).cloned(),
+            ("selector-new", new) => {
+                let new: NewSelector = serde_json::from_str(new).ok()?;
+                let mut selector = crate::onboarding::new_selector(state, &new.user, new.welcome);
+                selector.room_id = room.to_string();
+                selector.rendered = crate::onboarding::selector_text(state, &selector);
+                Some(selector)
+            }
+            _ => None,
+        }
+    }
+
+    /// A selector as it is posted: it pings who it mentions, a number per group. In a private
+    /// chat only while it is one (`private`), as before every post there.
+    async fn render_new_selector(&self, id: &str, room: &Room) -> Option<View> {
+        let selector = {
+            let state = self.ctx.state.lock().await;
+            self.selector_now(&state, id, room.room_id())?
+        };
+        if room.room_id() != self.ctx.room_id {
+            let user =
+                mxbot_common::matrix_sdk::ruma::OwnedUserId::try_from(selector.user_id.as_str())
+                    .ok()?;
+            if !crate::private::authorized(&self.ctx, room, &user).await {
+                return None;
+            }
+        }
+        let numbers = &crate::onboarding::NUMBERS[..selector
+            .group_ids
+            .len()
+            .min(crate::onboarding::NUMBERS.len())];
+        let view =
+            View::new(crate::onboarding::selector_message(&selector.rendered)).buttons(numbers);
+        self.draft(id, room.room_id(), Draft::Selector(selector));
+        Some(view)
+    }
+
+    /// The selector `id` is out as `event`: kept under its event (it replaces the person's
+    /// previous one in that room), the person greeted, a waiting welcome done.
+    async fn selector_posted(&self, id: &str, room: &RoomId, event: &EventId) {
+        let drafted = match self.taken(id, room) {
+            Some(Draft::Selector(selector)) => Some(selector),
+            _ => None,
+        };
+        let mut state = self.ctx.state.lock().await;
+        let Some(selector) = drafted.or_else(|| self.selector_now(&state, id, room)) else {
+            return;
+        };
+        if let Some(("welcome", pending_key)) = id.split_once(':') {
+            state.pending_welcomes.remove(pending_key);
+        }
+        let user = selector.user_id.clone();
+        state.greeted_users.insert(user.clone());
+        if !state.group_selectors.contains_key(event.as_str()) {
+            state.group_selectors.retain(|_, s| {
+                s.user_id != user || !crate::onboarding::in_room(s, room, &self.ctx)
+            });
+            state.group_selectors.insert(event.to_string(), selector);
+        }
+        if let Err(e) = state.save(&self.ctx.state_path).await {
+            warn!("Failed to save a group selector: {e}");
+        }
     }
 
     /// The reminder `new` as it is posted: notifying who it names, with ✅ and 🆘. Not on
@@ -488,6 +585,9 @@ impl Source for Tracked {
             ("reminder", event) => self.render_reminder(id, &room, event).await,
             ("selector", event) => self.render_selector(id, &room, event).await,
             ("menu", event) => self.render_menu(id, &room, event).await,
+            ("welcome" | "selector-new", _) if purpose == Purpose::Post => {
+                self.render_new_selector(id, &room).await
+            }
             ("reminder-new", new) if purpose == Purpose::Post => {
                 self.render_new_reminder(id, &room, &serde_json::from_str(new).ok()?)
                     .await
@@ -521,6 +621,10 @@ impl Source for Tracked {
             if let Err(e) = state.save(&self.ctx.state_path).await {
                 warn!("Failed to save a help board: {e}");
             }
+            return;
+        }
+        if matches!(id.split_once(':'), Some(("welcome" | "selector-new", _))) {
+            self.selector_posted(id, room_id, event).await;
             return;
         }
         if let Some(("reminder-new", new)) = id.split_once(':') {

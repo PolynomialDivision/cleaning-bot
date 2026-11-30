@@ -472,8 +472,11 @@ pub fn prepare_selector(
     Ok(selector)
 }
 
-/// Post a selector for `user_id` in `room` and seed the number reactions to
-/// tap. It replaces the user's previous selector in that room.
+/// Post a selector for `user_id` in `room` with the numbers to tap, through the live messages
+/// (`tracked`): it replaces the user's previous selector in that room once it is out. While the
+/// homeserver is away it waits, also across a restart. A first welcome waits in
+/// `pending_welcomes` (as before: sent again after a crash, under its transaction, it shows once);
+/// another goes under `key`.
 pub async fn post_selector(
     ctx: &BotContext,
     room: &Room,
@@ -489,52 +492,29 @@ pub async fn post_selector(
         );
     }
     let pending_key = format!("{}|{user_id}", room.room_id());
-    let mut state = ctx.state.lock().await;
-    let first_welcome = welcome && !state.greeted_users.contains(user_id);
-    let pending = state
-        .pending_welcomes
-        .get(&pending_key)
-        .filter(|_| first_welcome)
-        .cloned();
-    let selector = match pending {
-        // A welcome that may have gone out before a crash: send exactly it
-        // again. Its transaction ID makes the server hand back the event
-        // already sent, whose text then matches `rendered`.
-        Some(pending) => pending,
-        None => {
-            let selector = prepare_selector(&mut state, room.room_id(), user_id, welcome)?;
-            if first_welcome {
-                state
-                    .pending_welcomes
-                    .insert(pending_key.clone(), selector.clone());
+    let (id, key) = {
+        let mut state = ctx.state.lock().await;
+        if welcome && !state.greeted_users.contains(user_id) {
+            if !state.pending_welcomes.contains_key(&pending_key) {
+                let selector = prepare_selector(&mut state, room.room_id(), user_id, welcome)?;
+                state.pending_welcomes.insert(pending_key.clone(), selector);
+                state.save(&ctx.state_path).await?;
             }
-            selector
+            (
+                crate::tracked::welcome(&pending_key),
+                SendKey::stored(welcome_txn(&pending_key)),
+            )
+        } else {
+            let new = crate::tracked::NewSelector {
+                user: user_id.to_owned(),
+                welcome,
+                txn: key.txn_in(room.room_id()).to_string(),
+            };
+            (crate::tracked::new_selector(&new), key.clone())
         }
     };
-    state.save(&ctx.state_path).await?;
-    drop(state);
-    let content = selector_message(&selector.rendered);
-    let key = if first_welcome {
-        SendKey::stored(welcome_txn(&pending_key))
-    } else {
-        key.clone()
-    };
-    let event_id = mxbot_common::send::post(room, &content, &key).await?;
-    let numbers = selector.group_ids.len();
-    {
-        let mut state = ctx.state.lock().await;
-        state.greeted_users.insert(user_id.to_owned());
-        state.pending_welcomes.remove(&pending_key);
-        state
-            .group_selectors
-            .retain(|_, s| s.user_id != user_id || !in_room(s, room.room_id(), ctx));
-        state.group_selectors.insert(event_id.to_string(), selector);
-        state.save(&ctx.state_path).await?;
-    }
-    // Its numbers under keys of its own (sent again under the same key, none twice); from now
-    // on it is edited as a live message (`tracked`).
-    let placed = reaction::seed(room, &event_id, &NUMBERS[..numbers], &key.part("buttons")).await;
-    crate::tracked::posted_by_the_bot(ctx, room.room_id(), &event_id, &content, placed);
+    let how = mxbot_common::live::Show::default().keyed(key);
+    crate::tracked::show(ctx, &id, room.room_id(), how).await?;
     Ok(())
 }
 
@@ -546,7 +526,7 @@ pub(crate) fn welcome_txn(pending_key: &str) -> String {
 }
 
 /// A selector's `text`: it pings who it mentions (the one welcomed).
-fn selector_message(text: &str) -> Message {
+pub(crate) fn selector_message(text: &str) -> Message {
     format::message(text)
 }
 

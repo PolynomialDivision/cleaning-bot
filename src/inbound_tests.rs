@@ -2820,3 +2820,29 @@ async fn a_reminder_due_while_the_homeserver_is_away_is_posted_once_it_is_back()
         .unwrap();
     assert!(posts_of(&b.sent().await).is_empty());
 }
+
+/// A welcome due while the homeserver is away: posted once it is back, also after a restart,
+/// under the welcome's transaction, kept as her selector (before: it waited in
+/// `pending_welcomes` until she did something again).
+#[tokio::test]
+async fn a_welcome_due_while_the_homeserver_is_away_is_posted_once_it_is_back() {
+    let mut b = cleaning_bot().await;
+    let away = b.away_for_messages().await;
+    b.deliver(HOUSE, vec![joins("$carol", CAROL, None)]).await;
+    assert!(!b.state().await.greeted_users.contains(CAROL));
+    b.sends().await;
+
+    b.restart().await;
+    away.set(false);
+    b.live_round().await;
+    b.live_round().await;
+    let sent = b.sent().await;
+    let txn = crate::onboarding::welcome_txn(&format!("{HOUSE}|{CAROL}"));
+    let welcome = format!("$ev-{txn}");
+    assert_eq!(posts_of(&sent).len(), 1, "{sent:?}");
+    assert_eq!(buttons_of(&sent), [format!("{welcome} 1️⃣")]);
+    let st = b.state().await;
+    assert!(st.greeted_users.contains(CAROL));
+    assert!(st.pending_welcomes.is_empty());
+    assert_eq!(st.group_selectors[&welcome].user_id, CAROL);
+}
