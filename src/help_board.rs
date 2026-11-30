@@ -233,7 +233,8 @@ async fn open_private_chat(
             );
             mxbot_common::send::post(&chat, &content, key).await?;
         }
-        Opened::Reinvited(_) | Opened::Created(_) => {}
+        // (a chat that waits for them: only for a bot that keeps no chats)
+        Opened::Reinvited(_) | Opened::Created(_) | Opened::Waiting(_) => {}
         Opened::Unsure => return Ok(crate::private::ask_again()),
     }
     Ok(Outcome::Done)
