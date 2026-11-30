@@ -3194,3 +3194,36 @@ async fn her_command_while_the_server_cannot_say_whether_her_chat_is_private_is_
     let sent = b.sent_until("alice-chat m.room.encrypted", 1).await;
     assert_eq!(sent, ["alice-chat m.room.encrypted"]);
 }
+
+/// Her selector in her chat, edited while the server cannot say whether the chat is private: the
+/// edit waits and goes out once the server can (before: dropped until the next change).
+#[tokio::test]
+async fn a_selector_edit_while_the_server_cannot_say_whether_her_chat_is_private_waits() {
+    let b = cleaning_bot().await;
+    b.plan_as_left().await;
+    {
+        let mut st = b.ctx.state.lock().await;
+        let mut selector = crate::onboarding::new_selector(&st, ALICE, false);
+        selector.room_id = CHAT.into();
+        selector.rendered = "an older text".into();
+        st.group_selectors.insert("$in-her-chat".into(), selector);
+    }
+    let down = b.her_chat_state_down().await;
+    b.sends().await;
+
+    crate::onboarding::refresh_all_selectors(&b.ctx, &b.bot.client).await;
+    assert_eq!(b.sends().await, Vec::<String>::new(), "not yet");
+    assert_eq!(
+        b.state().await.group_selectors["$in-her-chat"].rendered,
+        "an older text"
+    );
+
+    down.set(false);
+    b.live_round().await;
+    assert_eq!(b.sends().await, ["alice-chat m.room.encrypted"]);
+    assert_ne!(
+        b.state().await.group_selectors["$in-her-chat"].rendered,
+        "an older text"
+    );
+    b.opened_nothing().await;
+}

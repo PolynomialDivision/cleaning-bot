@@ -227,20 +227,80 @@ impl Tracked {
         Some(View::new(message).buttons(&scheduler::REMINDER_BUTTONS))
     }
 
+    /// What the live message `id` in `room_id` shows now (`Source::render`; a private chat is
+    /// checked before, `Source::render_or_wait`).
+    async fn view(&self, id: &str, room_id: &RoomId, purpose: Purpose) -> Option<View> {
+        let room = self.ctx_room(room_id)?;
+        if id == BOARD {
+            let buttons = crate::help_board::BUTTONS.map(|(emoji, _)| emoji);
+            return Some(
+                View::new(crate::format::message(&crate::help_board::board_text()))
+                    .buttons(&buttons),
+            );
+        }
+        match id.split_once(':')? {
+            ("plan", key) => Some(self.render_plan(id, &room, parse_week(key)?).await),
+            ("reminder", event) => self.render_reminder(id, &room, event).await,
+            ("selector", event) => self.render_selector(id, &room, event).await,
+            ("menu", event) => self.render_menu(id, &room, event).await,
+            ("welcome" | "selector-new", _) if purpose == Purpose::Post => {
+                self.render_new_selector(id, &room).await
+            }
+            ("reminder-new", new) if purpose == Purpose::Post => {
+                self.render_new_reminder(id, &room, &serde_json::from_str(new).ok()?)
+                    .await
+            }
+            // posted by the bot itself (`trades`, `paper`), only edited here
+            _ if purpose == Purpose::Post => None,
+            ("request" | "question" | "early", event) => {
+                let swap = {
+                    let state = self.ctx.state.lock().await;
+                    let today = crate::state::today();
+                    match id.split_once(':')?.0 {
+                        "request" => crate::trades::request_swap(&state, event)?,
+                        "question" => crate::trades::question_swap(&state, event, today)?,
+                        _ => crate::trades::early_swap(&state, event)?,
+                    }
+                };
+                Some(self.render_swap(id, &room, swap).await)
+            }
+            ("paper", event) => {
+                let state = self.ctx.state.lock().await;
+                crate::paper::result_view(state.paper_scans.get(event)?)
+            }
+            _ => None,
+        }
+    }
+
+    /// The person of a selector `id` in a private chat (not the cleaning room), for the check
+    /// before it is posted or edited there.
+    async fn private_selector_of(
+        &self,
+        id: &str,
+        room_id: &RoomId,
+        purpose: Purpose,
+    ) -> Option<String> {
+        if room_id == self.ctx.room_id {
+            return None;
+        }
+        let state = self.ctx.state.lock().await;
+        match id.split_once(':')? {
+            ("selector", event) => Some(state.group_selectors.get(event)?.user_id.clone()),
+            ("welcome" | "selector-new", _) if purpose == Purpose::Post => {
+                Some(self.selector_now(&state, id, room_id)?.user_id)
+            }
+            _ => None,
+        }
+    }
+
     async fn render_selector(&self, id: &str, room: &Room, event: &str) -> Option<View> {
-        let (user, text, buttons) = {
+        // in a private chat only while it is one: `render_or_wait`
+        let (text, buttons) = {
             let state = self.ctx.state.lock().await;
             let selector = state.group_selectors.get(event)?;
             let text = crate::onboarding::selector_text(&state, selector);
-            (selector.user_id.clone(), text, selector.group_ids.len())
+            (text, selector.group_ids.len())
         };
-        // In a private chat only while it is one (`private`), as before every edit there.
-        if room.room_id() != self.ctx.room_id {
-            let user = mxbot_common::matrix_sdk::ruma::OwnedUserId::try_from(user).ok()?;
-            if !crate::private::authorized(&self.ctx, room, &user).await {
-                return None;
-            }
-        }
         let numbers = &crate::onboarding::NUMBERS[..buttons.min(crate::onboarding::NUMBERS.len())];
         let view = View::new(crate::format::message(&text)).buttons(numbers);
         self.draft(id, room.room_id(), Draft::Text(text));
@@ -296,14 +356,7 @@ impl Tracked {
             let state = self.ctx.state.lock().await;
             self.selector_now(&state, id, room.room_id())?
         };
-        if room.room_id() != self.ctx.room_id {
-            let user =
-                mxbot_common::matrix_sdk::ruma::OwnedUserId::try_from(selector.user_id.as_str())
-                    .ok()?;
-            if !crate::private::authorized(&self.ctx, room, &user).await {
-                return None;
-            }
-        }
+        // in a private chat only while it is one: `render_or_wait`
         let numbers = &crate::onboarding::NUMBERS[..selector
             .group_ids
             .len()
@@ -572,46 +625,38 @@ impl Source for Tracked {
     }
 
     async fn render(&self, id: &str, room_id: &RoomId, purpose: Purpose) -> Option<View> {
-        let room = self.ctx_room(room_id)?;
-        if id == BOARD {
-            let buttons = crate::help_board::BUTTONS.map(|(emoji, _)| emoji);
-            return Some(
-                View::new(crate::format::message(&crate::help_board::board_text()))
-                    .buttons(&buttons),
-            );
+        self.render_or_wait(id, room_id, purpose)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// A selector in a private chat only while it is one (`private`), as before every post and
+    /// edit there; not yet (it waits) while the server cannot say.
+    async fn render_or_wait(
+        &self,
+        id: &str,
+        room_id: &RoomId,
+        purpose: Purpose,
+    ) -> Result<Option<View>, String> {
+        if let Some(user) = self.private_selector_of(id, room_id, purpose).await {
+            let Some((room, user)) = self
+                .ctx_room(room_id)
+                .zip(mxbot_common::matrix_sdk::ruma::OwnedUserId::try_from(user.as_str()).ok())
+            else {
+                return Ok(None);
+            };
+            match crate::private::check(&self.ctx, &room, &user).await {
+                crate::private::Access::Yes => {}
+                crate::private::Access::No => return Ok(None),
+                crate::private::Access::Unsure => {
+                    return Err(
+                        "the server could not say whether the private chat is private".to_owned(),
+                    )
+                }
+            }
         }
-        match id.split_once(':')? {
-            ("plan", key) => Some(self.render_plan(id, &room, parse_week(key)?).await),
-            ("reminder", event) => self.render_reminder(id, &room, event).await,
-            ("selector", event) => self.render_selector(id, &room, event).await,
-            ("menu", event) => self.render_menu(id, &room, event).await,
-            ("welcome" | "selector-new", _) if purpose == Purpose::Post => {
-                self.render_new_selector(id, &room).await
-            }
-            ("reminder-new", new) if purpose == Purpose::Post => {
-                self.render_new_reminder(id, &room, &serde_json::from_str(new).ok()?)
-                    .await
-            }
-            // posted by the bot itself (`trades`, `paper`), only edited here
-            _ if purpose == Purpose::Post => None,
-            ("request" | "question" | "early", event) => {
-                let swap = {
-                    let state = self.ctx.state.lock().await;
-                    let today = crate::state::today();
-                    match id.split_once(':')?.0 {
-                        "request" => crate::trades::request_swap(&state, event)?,
-                        "question" => crate::trades::question_swap(&state, event, today)?,
-                        _ => crate::trades::early_swap(&state, event)?,
-                    }
-                };
-                Some(self.render_swap(id, &room, swap).await)
-            }
-            ("paper", event) => {
-                let state = self.ctx.state.lock().await;
-                crate::paper::result_view(state.paper_scans.get(event)?)
-            }
-            _ => None,
-        }
+        Ok(self.view(id, room_id, purpose).await)
     }
 
     async fn posted(&self, id: &str, room_id: &RoomId, event: &EventId) {
