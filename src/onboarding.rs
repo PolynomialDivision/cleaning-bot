@@ -540,7 +540,7 @@ pub async fn post_selector(
 
 /// The transaction ID of the first welcome of a user in a room (`pending_key`): sent again
 /// after a crash, it is the same and shows once.
-fn welcome_txn(pending_key: &str) -> String {
+pub(crate) fn welcome_txn(pending_key: &str) -> String {
     let txn = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, pending_key.as_bytes());
     format!("welcome-{txn}")
 }

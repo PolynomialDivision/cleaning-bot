@@ -2647,3 +2647,121 @@ async fn a_request_edit_while_the_homeserver_is_away_goes_out_once_it_is_back() 
         .starts_with("✅ **Sorted!**"));
     assert!(st.confirm_cards[&card].rendered.starts_with("✅ Done."));
 }
+
+// ── Posts the bot makes and live then edits: a reminder, a welcome and a selector ──────
+
+/// A reminder, from the tick or `!plan remind`: posted under its transaction (the tick's), with
+/// ✅ and 🆘, notifying who it names, kept under its event with the text it shows; a restart
+/// edits nothing, a change edits that event.
+#[tokio::test]
+async fn a_reminder_is_posted_with_its_buttons_and_then_edited_in_place() {
+    let mut b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+    b.sends().await;
+    let (year, week) = state::current_iso_week();
+    let turns = vec![(b.group.id.clone(), 0)];
+    let event = crate::scheduler::send_reminder(
+        &b.ctx,
+        &b.house(),
+        ReminderNote::StillOpen,
+        (year, week),
+        turns.clone(),
+        Some("reminder-test".to_owned()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(event.as_str(), "$tx-reminder-test");
+    let sent = b.sent().await;
+    let posts = posts_of(&sent);
+    assert_eq!(posts.len(), 1, "{sent:?}");
+    assert_eq!(posts[0].content["m.mentions"], mentions(&[ALICE]));
+    assert_eq!(
+        buttons_of(&sent),
+        ["✅", "🆘"].map(|key| format!("{event} {key}"))
+    );
+    let kept = b.state().await.reminder_messages[event.as_str()].clone();
+    assert_eq!((kept.iso_year, kept.iso_week), (year, week));
+    assert_eq!(kept.turns, turns);
+    assert_eq!(kept.sent_on, Some(state::today()));
+    assert!(kept
+        .rendered
+        .starts_with("🔔 Still open this week: @alice:example.org (Floor)"));
+    assert_eq!(
+        posts[0].first_line(),
+        "🔔 Still open this week: alice (Floor)"
+    );
+
+    b.restart().await;
+    b.refresh_plan().await;
+    assert!(edits_to(&b.sent().await, event.as_str()).is_empty());
+    b.deliver(HOUSE, vec![reaction("$done", ALICE, event.as_str(), "✅")])
+        .await;
+    let edits = edits_to(&b.sent().await, event.as_str());
+    assert_eq!(edits.len(), 1);
+    assert!(edits[0].0.starts_with("✨ All done"), "{edits:?}");
+    assert_eq!(
+        (edits[0].1.clone(), edits[0].2.clone()),
+        (json!({}), json!({}))
+    );
+
+    // an admin's `!plan remind` with Bob's turn open: answered, a reminder for him
+    b.deliver(HOUSE, vec![redaction("$undo", ALICE, "$done", false)])
+        .await;
+    b.sent().await;
+    b.deliver(HOUSE, vec![text("$remind", ADMIN, "!plan remind")])
+        .await;
+    let sent = b.sent().await;
+    let lines: Vec<String> = sent.iter().map(describe).collect();
+    assert_eq!(count(&lines, "house say ✅ Reminder sent."), 1, "{lines:?}");
+    assert_eq!(posts_of(&sent).len(), 2, "{lines:?}");
+    assert_eq!(buttons_of(&sent).len(), 2, "{lines:?}");
+    assert_eq!(b.state().await.reminder_messages.len(), 3);
+}
+
+/// A welcome: Carol joins, a selector greets her (under the welcome's transaction, numbers to
+/// tap), kept under its event, nothing pending; a restart sends nothing; `!mygroups` posts a
+/// new selector that replaces it in the state.
+#[tokio::test]
+async fn a_welcome_and_a_selector_are_posted_with_their_numbers_and_replace_the_old_one() {
+    let mut b = cleaning_bot().await;
+    b.sends_by_transaction().await;
+    b.sends().await;
+    b.deliver(HOUSE, vec![joins("$carol", CAROL, None)]).await;
+    let sent = b.sent().await;
+    let txn = crate::onboarding::welcome_txn(&format!("{HOUSE}|{CAROL}"));
+    let welcome = format!("$tx-{txn}");
+    let posts = posts_of(&sent);
+    assert_eq!(posts.len(), 1, "{sent:?}");
+    assert!(posts[0].first_line().starts_with("👋 Welcome"), "{sent:?}");
+    assert_eq!(posts[0].content["m.mentions"], mentions(&[CAROL]));
+    assert_eq!(buttons_of(&sent), [format!("{welcome} 1️⃣")]);
+    let st = b.state().await;
+    assert!(st.greeted_users.contains(CAROL));
+    assert!(st.pending_welcomes.is_empty());
+    assert!(st.group_selectors[&welcome].welcome);
+    assert_eq!(st.group_selectors[&welcome].user_id, CAROL);
+
+    b.restart().await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+    b.deliver(HOUSE, vec![joins("$carol-again", CAROL, None)])
+        .await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+
+    b.deliver(HOUSE, vec![text("$mine", CAROL, "!mygroups")])
+        .await;
+    let sent = b.sent().await;
+    let posts = posts_of(&sent);
+    assert_eq!(posts.len(), 1, "{sent:?}");
+    let st = b.state().await;
+    let carols: Vec<&String> = st
+        .group_selectors
+        .iter()
+        .filter(|(_, s)| s.user_id == CAROL)
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(carols.len(), 1);
+    assert_ne!(carols[0], &welcome);
+    assert!(!st.group_selectors[carols[0]].welcome);
+    assert_eq!(buttons_of(&sent), [format!("{} 1️⃣", carols[0])]);
+}
