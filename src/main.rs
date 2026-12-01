@@ -469,6 +469,9 @@ async fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
     };
     bot.inbound()
         .lanes(Lanes::One)
+        // from an admin's direct chat only their `!` messages pass as theirs; the rest counts
+        // only as `takes` says
+        .console_commands_only()
         .handled_before(handled_before)
         .recover_reactions({
             let ctx = ctx.clone();
@@ -516,14 +519,9 @@ async fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
 
 /// Commands (every `!` line of a message) and pictures for the paper.
 async fn on_message(ctx: &BotContext, event: Event, said: Said) -> Outcome {
-    // An admin's `!` message in their direct chat (the console passed it): their commands,
-    // answered there. Anything else the console passed counts only as `takes` says, as it did
-    // before (only a `!` message made it the admin's).
-    let admin_dm = event.console && said.raw_body().trim().starts_with('!');
-    if !admin_dm {
-        if event.console && !takes(ctx, &event, Kind::Message).await {
-            return Outcome::Done;
-        }
+    // An admin's `!` message in their direct chat (the console passed it, `console_commands_only`):
+    // their commands, answered there.
+    if !event.console {
         if let Some(outcome) = from_private_chat(ctx, &event).await {
             return outcome;
         }
@@ -629,10 +627,6 @@ async fn on_message(ctx: &BotContext, event: Event, said: Said) -> Outcome {
 /// A reaction: a paper confirmation, a selector, turn menu or help board button, a swap, or a
 /// ✅ on the plan or a reminder.
 async fn on_reaction(ctx: &BotContext, event: Event, reaction: Reaction) -> Outcome {
-    // From an admin's direct chat, as from any room: only as `takes` says.
-    if event.console && !takes(ctx, &event, Kind::Reaction).await {
-        return Outcome::Done;
-    }
     if let Some(outcome) = from_private_chat(ctx, &event).await {
         return outcome;
     }
