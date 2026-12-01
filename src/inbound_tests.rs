@@ -926,6 +926,149 @@ async fn only_messages_that_still_wait_for_taps_are_read_back() {
     assert_eq!(ids(OTHER), Vec::<String>::new());
 }
 
+/// Two years of weekly plans: `shown` lists the plans the bot may still edit (from last week
+/// on; an older one while a ✅ on it still marks an open turn, or while a ✅ on it can be taken
+/// back), not the others; how long it takes is printed (`--nocapture`).
+#[test]
+fn shown_lists_the_plans_the_bot_may_still_edit() {
+    let (mut st, group) = plan();
+    let (year, week) = state::current_iso_week();
+    let alice = st.persons[0].id.clone();
+    for back in 1..=104 {
+        let (y, w) = state::add_weeks(year, week, -back);
+        st.apply_event(DomainEvent::SlotAssigned {
+            group_id: group.id.clone(),
+            slot_index: 0,
+            iso_year: y,
+            iso_week: w,
+            shift: 0,
+            person_id: Some(alice.clone()),
+            source: AssignmentSource::RoundRobin,
+            actor_id: None,
+            previous_person_id: None,
+        })
+        .unwrap();
+        // 30 weeks ago Alice did not tick her turn
+        if back != 30 {
+            st.apply_event(DomainEvent::CleaningCompleted {
+                completed_on: None,
+                group_id: group.id.clone(),
+                slot_id: None,
+                person_id: alice.clone(),
+                responsible_person_ids: vec![alice.clone()],
+                iso_year: y,
+                iso_week: w,
+                shift: 0,
+            })
+            .unwrap();
+        }
+        st.weekly_plan_canonical
+            .insert(format!("{y}-W{w:02}"), format!("$plan-{back}"));
+    }
+    // her ✅ of 50 weeks ago can be taken back
+    let old = state::add_weeks(year, week, -50);
+    st.reaction_dones.insert(
+        "$old-tick".into(),
+        state::ReactionDone {
+            group_id: group.id.clone(),
+            completed_by_id: alice.clone(),
+            iso_year: old.0,
+            iso_week: old.1,
+            marked: vec![],
+        },
+    );
+    let started = std::time::Instant::now();
+    let shown = crate::tracked::shown_in(&st, room(HOUSE), (year, week), state::today());
+    let took = started.elapsed();
+    eprintln!("shown: {} live messages in {took:?}", shown.len());
+    let mut plans: Vec<String> = shown
+        .iter()
+        .filter(|shown| shown.id.starts_with("plan:"))
+        .map(|shown| shown.event.to_string())
+        .collect();
+    plans.sort();
+    assert_eq!(plans, ["$plan-1", "$plan-30", "$plan-50"]);
+}
+
+/// A ✅ on the plan of a week long over: where Alice's turn is still open it marks it and the
+/// plan is edited (a live message still); where all is done it is answered as before
+/// (nothing to mark), and nothing is edited.
+#[tokio::test]
+async fn a_tick_on_a_plan_long_over_marks_an_open_turn_and_is_answered_as_before_otherwise() {
+    let b = cleaning_bot().await;
+    let (year, week) = state::current_iso_week();
+    let (open, closed) = (
+        state::add_weeks(year, week, -30),
+        state::add_weeks(year, week, -40),
+    );
+    {
+        let mut st = b.ctx.state.lock().await;
+        let alice = st.person_by_matrix_id(ALICE).unwrap().id.clone();
+        for ((y, w), plan) in [(open, "$open-plan"), (closed, "$closed-plan")] {
+            st.apply_event(DomainEvent::SlotAssigned {
+                group_id: b.group.id.clone(),
+                slot_index: 0,
+                iso_year: y,
+                iso_week: w,
+                shift: 0,
+                person_id: Some(alice.clone()),
+                source: AssignmentSource::RoundRobin,
+                actor_id: None,
+                previous_person_id: None,
+            })
+            .unwrap();
+            st.weekly_plan_event_ids.insert(plan.into(), (y, w));
+            st.weekly_plan_canonical
+                .insert(format!("{y}-W{w:02}"), plan.into());
+        }
+        st.apply_event(DomainEvent::CleaningCompleted {
+            completed_on: None,
+            group_id: b.group.id.clone(),
+            slot_id: None,
+            person_id: alice.clone(),
+            responsible_person_ids: vec![alice],
+            iso_year: closed.0,
+            iso_week: closed.1,
+            shift: 0,
+        })
+        .unwrap();
+    }
+    b.sends().await;
+
+    b.deliver(
+        HOUSE,
+        vec![reaction("$tick-closed", ALICE, "$closed-plan", "✅")],
+    )
+    .await;
+    let sent = b.sent().await;
+    assert_eq!(
+        sent.iter()
+            .map(|s| (describe(s), s.in_reply_to().unwrap_or_default().to_owned()))
+            .collect::<Vec<_>>(),
+        [(
+            "house say alice 🤷 You have no open turn this week, nothing to mark.".to_owned(),
+            "$closed-plan".to_owned()
+        )]
+    );
+
+    b.deliver(
+        HOUSE,
+        vec![reaction("$tick-open", ALICE, "$open-plan", "✅")],
+    )
+    .await;
+    let st = b.state().await;
+    assert!(st.is_turn_slot_done(&b.group, 0, Turn::new(open.0, open.1, 0)));
+    drop(st);
+    let edits: Vec<String> = b
+        .sent()
+        .await
+        .iter()
+        .filter(|s| s.rel_type() == Some("m.replace"))
+        .map(|s| s.relates_to().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(edits, ["$open-plan"]);
+}
+
 // ── A tap handed over twice ───────────────────────────────────────────────────
 //
 // The pipeline hands an event over again at the next start when the process ended after its

@@ -30,7 +30,7 @@
 //! restart that would not have gone out before.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex as StdMutex, OnceLock},
 };
 
@@ -527,8 +527,18 @@ pub(crate) fn shown_in(
         true => shown.taps(),
         false => shown,
     };
+    // the plans the bot may still edit: from last week on; an older one while a ✅ on it still
+    // marks an open turn, or while a ✅ on it can be taken back
+    let last_week = crate::state::add_weeks(this_week.0, this_week.1, -1);
+    let undoable: HashSet<(i32, u32)> = (state.reaction_dones.values())
+        .map(|done| (done.iso_year, done.iso_week))
+        .collect();
+    let open = reactions::open_weeks(state);
     for (key, event) in &state.weekly_plan_canonical {
         if let (Ok(event), Some(week)) = (OwnedEventId::try_from(event.as_str()), parse_week(key)) {
+            if week < last_week && !undoable.contains(&week) && !open(week) {
+                continue;
+            }
             shown.push(taps(Shown::new(format!("plan:{key}"), house, &event), week));
         }
     }

@@ -15,6 +15,8 @@
 //! restart: doesn't count. The bot's own redactions (it clears consumed
 //! taps, see `onboarding::consume_tap`) never get here.
 
+use std::collections::HashSet;
+
 use mxbot_common::matrix_sdk::ruma::{OwnedEventId, RoomId};
 
 use crate::{
@@ -67,7 +69,41 @@ pub(crate) fn taps_count(state: &State, week: (i32, u32), this_week: (i32, u32))
 
 /// Whether a turn of `week` someone holds is not done yet: a ✅ on that week's plan or
 /// reminders still marks it.
-fn week_open(state: &State, (year, week): (i32, u32)) -> bool {
+fn week_open(state: &State, week: (i32, u32)) -> bool {
+    week_open_by(state, week, |group, slot, turn| {
+        state.is_turn_slot_done(group, slot, turn)
+    })
+}
+
+/// [`week_open`] for many weeks: what is done is looked up in an index of the completions made
+/// once (as `State::completion_for` finds them), not in a pass over them for each turn.
+pub(crate) fn open_weeks(state: &State) -> impl Fn((i32, u32)) -> bool + '_ {
+    let mut any_slot = HashSet::new();
+    let mut by_slot = HashSet::new();
+    for c in &state.completions {
+        let turn = (c.iso_year, c.iso_week, c.shift);
+        any_slot.insert((c.group_id.as_str(), turn));
+        by_slot.insert((c.group_id.as_str(), turn, c.slot_id.as_deref()));
+    }
+    move |week| {
+        week_open_by(state, week, |group, slot, turn| {
+            let at = (turn.year, turn.week, turn.shift);
+            match group.is_multi_slot() {
+                false => any_slot.contains(&(group.id.as_str(), at)),
+                true => {
+                    let slot_id = group.slots.get(slot).map(|s| s.id.as_str());
+                    by_slot.contains(&(group.id.as_str(), at, slot_id))
+                }
+            }
+        })
+    }
+}
+
+fn week_open_by(
+    state: &State,
+    (year, week): (i32, u32),
+    done: impl Fn(&crate::domain::CleaningGroup, usize, crate::rhythm::Turn) -> bool,
+) -> bool {
     state
         .cleaning_groups
         .iter()
@@ -78,8 +114,7 @@ fn week_open(state: &State, (year, week): (i32, u32)) -> bool {
                 .into_iter()
                 .any(|turn| {
                     State::slot_indices(group).any(|slot| {
-                        state.slot_assignee(group, slot, turn).is_some()
-                            && !state.is_turn_slot_done(group, slot, turn)
+                        !done(group, slot, turn) && state.slot_assignee(group, slot, turn).is_some()
                     })
                 })
         })
