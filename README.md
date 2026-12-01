@@ -771,3 +771,9 @@ the rest still applies. A filled-in box counts as taken back (and is named
 too). A crumpled sheet is refused as a whole: smooth it out and retake. Residents can record their own duties;
 administrators can confirm a shared sheet. `!plan pdf history` remains a compact
 read-only report. See [paper workflow, dependencies and tests](docs/PAPER.md).
+
+While the bot renders a `!plan pdf` or reads a photo of a sheet (seconds, sometimes a
+minute), it puts 👀 on that message, if the job still runs after two seconds, and takes it
+away once its answer is there (also when it fails; after a restart in the middle, at the
+start). `[matrix] working_reaction = false` switches this off. The messages with a 👀 are
+kept in `working.json` in the store.

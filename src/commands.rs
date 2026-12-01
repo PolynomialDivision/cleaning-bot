@@ -87,6 +87,13 @@ pub enum Answer {
 }
 
 impl Answer {
+    /// The message answered.
+    pub fn event(&self) -> &OwnedEventId {
+        match self {
+            Answer::Reply(to) | Answer::InThread { to, .. } => to,
+        }
+    }
+
     /// `message` as this answer.
     pub fn apply(&self, message: Message) -> Message {
         match self {
@@ -187,15 +194,10 @@ pub async fn handle(
             return cmd_announceweek(ctx, sender, &main).await;
         }
         ("!plan", Some("pdf")) => {
-            return cmd_pdf(
-                ctx,
-                sender,
-                room,
-                rest,
-                Some(answer_to),
-                &mxbot_common::send::SendKey::fresh(),
-            )
-            .await
+            let asked = answer_to.event().to_owned();
+            let key = mxbot_common::send::SendKey::fresh();
+            let pdf = cmd_pdf(ctx, sender, room, rest, Some(answer_to), &key);
+            return ctx.working.on(room, &asked, pdf).await;
         }
         ("!mygroups", _) => return cmd_mygroups(ctx, sender, room).await,
         ("!take" | "!takeover", _) => {

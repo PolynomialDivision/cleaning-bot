@@ -975,6 +975,20 @@ pub async fn image(
     {
         return Ok(());
     }
+    // Reading the photo takes a while: 👀 on it meanwhile (`[matrix] working_reaction`).
+    ctx.working
+        .on(room, event, read(ctx, room, user, event, image))
+        .await
+}
+
+/// Download the photo `event`, read the sheet on it and answer with what it shows.
+async fn read(
+    ctx: &BotContext,
+    room: &Room,
+    user: &OwnedUserId,
+    event: &OwnedEventId,
+    image: &ImageMessageEventContent,
+) -> Result<()> {
     let bytes = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         room.client().media().get_file(image, false),

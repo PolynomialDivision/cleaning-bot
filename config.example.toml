@@ -5,6 +5,8 @@ user_id       = "@cleaningbot:example.org"
 access_token  = "syt_REPLACE_ME"
 device_id     = "REPLACE_ME"
 # recovery_key = "OPTIONAL RECOVERY KEY"
+# 👀 on a `!plan pdf` and on a photo of the paper plan while the bot works on it (default on).
+# working_reaction = true
 
 [security]
 # Users allowed to invite the bot ("all" = anyone, [] = nobody).

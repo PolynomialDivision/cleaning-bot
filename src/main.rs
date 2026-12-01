@@ -114,6 +114,9 @@ pub struct BotContext {
     pub privacy: mxbot_common::private::Verdicts,
     /// The house's zone: `[schedule] timezone`, else `TZ`, else Berlin (`Zone::or_env`).
     pub zone: mxbot_common::clock::Zone,
+    /// 👀 on a `!plan pdf` and on a photo of the paper plan while the bot works on it
+    /// (`[matrix] working_reaction`).
+    pub working: mxbot_common::working::Working,
 }
 
 impl BotContext {
@@ -288,6 +291,11 @@ async fn main() -> Result<()> {
         live: Arc::default(),
         privacy: bot.privacy(),
         zone,
+        working: mxbot_common::working::Working::open(
+            store_path.join("working.json"),
+            config.matrix.working_reaction,
+        )
+        .await?,
     };
     // The plan, the reminders and the other messages edited in place (`tracked`); what had to
     // wait goes out in its own task.
@@ -325,6 +333,11 @@ async fn main() -> Result<()> {
     // What it brought is handled before the start-up below, as when the sync ran the handlers.
     inbound.settled().await;
     info!("Initial sync complete");
+    // A 👀 a stop in the middle of a long job left behind goes.
+    tokio::spawn({
+        let (working, client) = (ctx.working.clone(), client.clone());
+        async move { working.tidy(&client).await }
+    });
     synced.store(true, std::sync::atomic::Ordering::Release);
 
     // Show real Matrix display names in !status/!groups right away instead

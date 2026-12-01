@@ -266,8 +266,21 @@ async fn cleaning_bot() -> Bench {
     cleaning_bot_with(|inbound| inbound).await
 }
 
+/// [`cleaning_bot`] with 👀 while it works, after `after` (`mxbot_common::working`).
+async fn cleaning_bot_working(after: std::time::Duration) -> Bench {
+    bench(|inbound| inbound, Some(after)).await
+}
+
 /// [`cleaning_bot`], its pipeline started through `first` (a clock in the past, say).
 async fn cleaning_bot_with(first: impl FnOnce(InboundBuilder) -> InboundBuilder) -> Bench {
+    bench(first, None).await
+}
+
+/// [`cleaning_bot_with`], 👀 while it works after `working` (none: switched off).
+async fn bench(
+    first: impl FnOnce(InboundBuilder) -> InboundBuilder,
+    working: Option<std::time::Duration>,
+) -> Bench {
     let server = Homeserver::new().await;
     let dir = tempfile::tempdir().unwrap();
     let bot = server
@@ -334,6 +347,16 @@ async fn cleaning_bot_with(first: impl FnOnce(InboundBuilder) -> InboundBuilder)
         live: Default::default(),
         privacy: bot.privacy(),
         zone: mxbot_common::clock::Zone::UTC,
+        working: match working {
+            Some(after) => mxbot_common::working::Working::open_after(
+                dir.path().join("working.json"),
+                true,
+                after,
+            )
+            .await
+            .unwrap(),
+            None => mxbot_common::working::Working::off(),
+        },
     };
     crate::tracked::open(&ctx, &bot.client, fast_outbox(dir.path()))
         .await

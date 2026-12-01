@@ -215,6 +215,7 @@ fn test_context(state: State) -> (BotContext, PathBuf, OwnedUserId) {
         acting: None,
         live: Default::default(),
         privacy: Default::default(),
+        working: mxbot_common::working::Working::off(),
         zone: mxbot_common::clock::Zone::UTC,
     };
     (ctx, path, admin)
@@ -259,6 +260,7 @@ pub(super) fn test_context_with_horizon(
         acting: None,
         live: Default::default(),
         privacy: Default::default(),
+        working: mxbot_common::working::Working::off(),
         zone: mxbot_common::clock::Zone::UTC,
     };
     (ctx, path, admin)
