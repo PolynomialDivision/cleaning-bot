@@ -795,14 +795,9 @@ pub async fn run_round(
 /// addressed to them.
 pub async fn tell_admins(ctx: &BotContext, client: &Client, text: &str) {
     let admins_now = ctx.admin_users.current();
-    let dms: Vec<_> = client
-        .joined_rooms()
-        .into_iter()
-        .filter(|room| mxbot_common::rooms::admin_dm_partner(room, &admins_now).is_some())
-        .collect();
     let content = crate::format::message;
     let fresh = mxbot_common::send::SendKey::fresh;
-    if dms.is_empty() {
+    if mxbot_common::send::admin_rooms(client, &admins_now).is_empty() {
         let mut admins: Vec<String> = admins_now.iter().map(|u| u.to_string()).collect();
         admins.sort();
         let Some(room) = client.get_room(&ctx.room_id) else {
@@ -815,11 +810,8 @@ pub async fn tell_admins(ctx: &BotContext, client: &Client, text: &str) {
         }
         return;
     }
-    for room in dms {
-        if let Err(e) = mxbot_common::send::post(&room, &content(text), &fresh()).await {
-            warn!("Directory: telling an admin: {e}");
-        }
-    }
+    // a chat it failed in is logged there
+    let _ = mxbot_common::send::tell_admins(client, &admins_now, &content(text), &fresh()).await;
 }
 
 // ── Admin commands ──────────────────────────────────────────────────────────
