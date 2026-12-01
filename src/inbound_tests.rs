@@ -3373,3 +3373,44 @@ async fn a_selector_edit_while_the_server_cannot_say_whether_her_chat_is_private
     );
     b.opened_nothing().await;
 }
+
+/// A notice for the admins goes into the admin's direct chat only; without one, into the
+/// cleaning room with the admins' IDs under it.
+#[tokio::test]
+async fn a_notice_for_the_admins_goes_into_their_direct_chats_else_into_the_cleaning_room() {
+    let b = cleaning_bot().await;
+    b.sent().await;
+    crate::directory::reconcile::tell_admins(&b.ctx, &b.bot.client, "📇 Held: **two** leave").await;
+    let sent = b.sent().await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].room.as_str(), ADMIN_DM);
+    assert_eq!(
+        sent[0].content,
+        json!({"msgtype": "m.text", "body": "📇 Held: two leave",
+               "format": "org.matrix.custom.html",
+               "formatted_body": "📇 Held: <strong>two</strong> leave", "m.mentions": {}})
+    );
+
+    let others = BotContext {
+        admin_users: HashSet::from([
+            OwnedUserId::try_from("@zoe:example.org").unwrap(),
+            OwnedUserId::try_from("@yann:example.org").unwrap(),
+        ])
+        .into(),
+        ..b.ctx.clone()
+    };
+    crate::directory::reconcile::tell_admins(&others, &b.bot.client, "📇 Held: **two** leave")
+        .await;
+    let sent = b.sent().await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].room.as_str(), HOUSE);
+    assert_eq!(
+        sent[0].content,
+        json!({"msgtype": "m.text", "body": "📇 Held: two leave\nyann zoe",
+               "format": "org.matrix.custom.html",
+               "formatted_body": "📇 Held: <strong>two</strong> leave<br>\
+                   <a href=\"https://matrix.to/#/@yann:example.org\">yann</a> \
+                   <a href=\"https://matrix.to/#/@zoe:example.org\">zoe</a>",
+               "m.mentions": {"user_ids": ["@yann:example.org", "@zoe:example.org"]}})
+    );
+}
