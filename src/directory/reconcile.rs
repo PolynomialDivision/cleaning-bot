@@ -151,7 +151,7 @@ pub struct Round {
 }
 
 /// How many departures one round may carry out of `group`: `max(2, 20 %)` of its active
-/// people (as mxbot-common's `membership::removal_limit` for a room).
+/// people (mxbot-common's `membership::removal_limit`, the rule plenum-bot's rooms follow too).
 pub fn mass_limit(state: &State, group: &GroupId) -> usize {
     let members = state.group_by_id(group).map_or(0, |g| {
         g.member_ids
@@ -159,7 +159,7 @@ pub fn mass_limit(state: &State, group: &GroupId) -> usize {
             .filter(|p| state.person_by_id(p).is_some_and(|p| p.active))
             .count()
     });
-    (members / 5).max(2)
+    mxbot_common::membership::removal_limit(members)
 }
 
 /// The groups more people would leave at once than [`mass_limit`]: group → (leaving, limit).
