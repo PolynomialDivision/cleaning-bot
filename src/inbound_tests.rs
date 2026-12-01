@@ -637,6 +637,53 @@ async fn which_commands_are_run_where_and_how_often() {
     assert_eq!(b.sends().await, Vec::<String>::new());
 }
 
+/// From the admin's direct chat (the admin is not in the cleaning room): their `!` lines are
+/// their commands, answered there; the rest counts only as in any private chat.
+#[tokio::test]
+async fn from_the_admins_chat_only_their_commands_count() {
+    let b = cleaning_bot().await;
+    b.sent().await;
+    let downloads = b.downloads().await;
+    b.deliver(
+        ADMIN_DM,
+        vec![
+            text("$dm-text", ADMIN, "Who has the kitchen this week?"),
+            reaction("$dm-tick", ADMIN, REMINDER, "✅"),
+            reaction("$dm-board", ADMIN, BOARD, "📅"),
+            image("$dm-photo", ADMIN),
+            // a picture whose caption starts with `!`
+            message(
+                "$dm-bang-photo",
+                ADMIN,
+                json!({"msgtype": "m.image", "body": "!plan.jpg", "url": "mxc://example.org/sheet",
+                       "info": {"mimetype": "image/jpeg", "size": 1000}}),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+    assert_eq!(b.downloads().await, downloads);
+    assert!(!b.done().await);
+    // their commands: answered there, the console's by the console
+    let help_first = crate::commands::help_text()
+        .lines()
+        .next()
+        .unwrap()
+        .replace("**", "");
+    b.deliver(ADMIN_DM, vec![text("$dm-help", ADMIN, "!help")])
+        .await;
+    assert_eq!(b.sends().await, [format!("admin-dm say {help_first}")]);
+    // a message that does not start with `!` is not theirs as admin: as in any private chat
+    b.deliver(ADMIN_DM, vec![text("$dm-later-help", ADMIN, "Hi\n!help")])
+        .await;
+    assert_eq!(b.sends().await, Vec::<String>::new());
+    b.deliver(ADMIN_DM, vec![text("$dm-console", ADMIN, "!admin status")])
+        .await;
+    let sent = b.sends().await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].starts_with("admin-dm say 🤖"), "{sent:?}");
+}
+
 #[tokio::test]
 async fn a_tick_on_a_reminder_counts_and_taking_it_back_undoes_it() {
     let b = cleaning_bot().await;
