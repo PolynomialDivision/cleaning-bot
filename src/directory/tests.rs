@@ -1410,6 +1410,133 @@ fn moving_out_counts_in_each_group_it_leaves() {
     assert!(state.directory.held.iter().all(|(_, g)| g == &kitchen));
 }
 
+/// The guard against many departures at once at its edges: of a group of `members`, `leaving`
+/// moved out; they leave while they are at most `max(2, members / 5)`; one more and nobody
+/// leaves, the admins are told once. A directory that cannot be read (its last good read too
+/// old: a failed read never gets to a round) lets nobody leave, however few.
+#[test]
+fn the_mass_departure_guard_at_its_edges() {
+    // (members, leaving, limit, they leave)
+    for (members, leaving, limit, go) in [
+        // small groups: two leave, even all of a group of two
+        (1, 1, 2, true),
+        (2, 2, 2, true),
+        (3, 2, 2, true),
+        (3, 3, 2, false),
+        (9, 2, 2, true),
+        (9, 3, 2, false),
+        // exactly 20 %, and one more
+        (10, 2, 2, true),
+        (10, 3, 2, false),
+        (14, 2, 2, true),
+        (14, 3, 2, false),
+        (15, 3, 3, true),
+        (15, 4, 3, false),
+        (25, 5, 5, true),
+        (25, 6, 5, false),
+        // nobody leaving
+        (4, 0, 2, true),
+    ] {
+        let case = format!("{members} people, {leaving} leaving");
+        let mut state = State::default();
+        state.created_at = Some(Utc::now());
+        let kitchen = group(&mut state, "Kitchen", None);
+        let ids: Vec<PersonId> = (0..members)
+            .map(|i| {
+                add(
+                    &mut state,
+                    &format!("@p{i}:house.org"),
+                    Some(&format!("u-{i}")),
+                    &[&kitchen],
+                )
+            })
+            .collect();
+        plan(&mut state);
+        reviewed(&mut state);
+        assert_eq!(mass_limit(&state, &kitchen), limit, "{case}");
+        let (ctx, _) = context(State::default());
+        let dir = || {
+            (0..members)
+                .map(|i| {
+                    let r = R::new(&format!("u-{i}"), &format!("p{i}"));
+                    if i < leaving {
+                        r.groups(&["former-residents"])
+                    } else {
+                        r
+                    }
+                })
+                // someone lives here whoever moves out (else nobody leaves for it)
+                .chain([R::new("u-other", "other")])
+                .collect::<Vec<_>>()
+        };
+        let t0 = SystemTime::now();
+        let out = round(&ctx, &mut state, &snapshot(dir(), t0), &rules(), t0);
+        assert_eq!(out, Round::default(), "{case}: the first read");
+        let t1 = t0 + 15 * MIN;
+        let out = round(&ctx, &mut state, &snapshot(dir(), t1), &rules(), t1);
+        if go {
+            assert!(
+                ids[..leaving].iter().all(|p| !state.is_member(&kitchen, p)),
+                "{case}"
+            );
+            assert!(state.directory.held.is_empty(), "{case}");
+            assert_eq!(out.notices.len(), leaving, "{case}: {out:?}");
+            assert_eq!(out.plan_changed, leaving > 0, "{case}");
+        } else {
+            assert!(ids.iter().all(|p| state.is_member(&kitchen, p)), "{case}");
+            assert_eq!(state.directory.held.len(), leaving, "{case}");
+            assert_eq!(out.notices.len(), 1, "{case}: {out:?}");
+            assert!(
+                out.notices[0].contains(&format!("Kitchen: {leaving}, more than {limit}")),
+                "{case}: {}",
+                out.notices[0]
+            );
+            assert!(!out.plan_changed, "{case}");
+        }
+        assert!(ids[leaving..].iter().all(|p| state.is_member(&kitchen, p)));
+    }
+    // The directory cannot be read: its last good read grows old, nobody leaves, not even one
+    // of three.
+    let mut state = State::default();
+    state.created_at = Some(Utc::now());
+    let kitchen = group(&mut state, "Kitchen", None);
+    let ids: Vec<PersonId> = (0..3)
+        .map(|i| {
+            add(
+                &mut state,
+                &format!("@p{i}:house.org"),
+                Some(&format!("u-{i}")),
+                &[&kitchen],
+            )
+        })
+        .collect();
+    plan(&mut state);
+    reviewed(&mut state);
+    let (ctx, _) = context(State::default());
+    let dir = || {
+        (0..3)
+            .map(|i| {
+                let r = R::new(&format!("u-{i}"), &format!("p{i}"));
+                if i == 0 {
+                    r.groups(&["former-residents"])
+                } else {
+                    r
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let t0 = SystemTime::now();
+    round(&ctx, &mut state, &snapshot(dir(), t0), &rules(), t0);
+    let read = snapshot(dir(), t0 + 15 * MIN);
+    let out = round(&ctx, &mut state, &read, &rules(), t0 + 76 * MIN);
+    assert_eq!(out, Round::default());
+    assert!(ids.iter().all(|p| state.is_member(&kitchen, p)));
+    // Read again: the one leaves.
+    let t1 = t0 + 30 * MIN;
+    round(&ctx, &mut state, &snapshot(dir(), t1), &rules(), t1);
+    assert!(!state.is_member(&kitchen, &ids[0]));
+}
+
 /// The first departures after an upgrade (nothing remembered yet) wait for an admin however
 /// few, kitchen moves too; after that the limits alone hold them. Switching residents on
 /// later starts over.
