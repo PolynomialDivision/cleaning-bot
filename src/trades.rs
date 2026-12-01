@@ -16,7 +16,7 @@
 //!
 //! Every handover is a `Trade`: frozen assignments (`SlotAssigned`) from
 //! someone to someone, undone together or not at all. The logic is plain
-//! state changes, `today` passed in; the Matrix side is at the end.
+//! state changes, `today` passed in; the Matrix side is in `matrix.rs`.
 
 use std::collections::HashSet;
 
