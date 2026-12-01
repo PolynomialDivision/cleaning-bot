@@ -36,6 +36,7 @@ use crate::{
 };
 
 mod scheduled;
+mod working;
 
 const HOUSE: &str = "!house:example.org";
 /// Alice's private chat with the bot: encrypted, and the server says it is just the two.
