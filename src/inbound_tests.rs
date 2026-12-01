@@ -35,6 +35,7 @@ use crate::{
     BotContext,
 };
 
+mod corpus;
 mod scheduled;
 mod working;
 
