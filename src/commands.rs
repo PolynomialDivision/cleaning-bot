@@ -3,7 +3,11 @@ use matrix_sdk::{
     ruma::{events::room::message::RoomMessageEventContent, OwnedEventId, OwnedUserId},
     Room,
 };
-use mxbot_common::{format::Message, matrix_sdk};
+use mxbot_common::{
+    command::{Commands, Spec},
+    format::Message,
+    matrix_sdk,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -48,6 +52,38 @@ pub(crate) use setup::person_has_activity;
 use setup::*;
 use stats::*;
 use swaps::*;
+
+/// The bot's commands: every line of a message that starts with `!` is one (`each_line`), a
+/// `!` word the bot does not know too (`unknown_heads`: a renamed command gets its hint, and an
+/// unknown one is marked carried out as before), as written (`case_sensitive`, `raw_body`).
+/// What follows a head is read per command ([`handle`]); the help is written by hand.
+pub(crate) const COMMANDS: Commands = Commands::flat(&[
+    Spec::new("help", "", ""),
+    Spec::new("status", "", ""),
+    Spec::new("next", "", "").aliases(&["myplan", "mycleaning"]),
+    Spec::new("plan", "", ""),
+    Spec::new("mygroups", "", ""),
+    Spec::new("groups", "", ""),
+    Spec::new("take", "", "").aliases(&["takeover"]),
+    Spec::new("sos", "", "").aliases(&["cant"]),
+    Spec::new("done", "", ""),
+    Spec::new("undo", "", ""),
+    Spec::new("ical", "", ""),
+    Spec::new("join", "", ""),
+    Spec::new("leave", "", ""),
+    Spec::new("swap", "", ""),
+    Spec::new("acceptswap", "", ""),
+    Spec::new("rejectswap", "", ""),
+    Spec::new("stats", "", ""),
+    Spec::new("cleaning", "", ""),
+    Spec::new("member", "", ""),
+    Spec::new("directory", "", ""),
+    Spec::new("validate", "", ""),
+])
+.case_sensitive()
+.raw_body()
+.each_line()
+.unknown_heads();
 
 /// Shell-like tokenizer: splits on whitespace but keeps "quoted strings" together.
 /// Quotes are stripped from the resulting tokens. Straight and typographic

@@ -10,7 +10,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use anyhow::Result;
 use mxbot_common::{
     dispatch::{
-        Event, InboundBuilder, Kind, Lanes, Member, Outcome, Reaction, Redaction, Rooms, Said,
+        Command, Event, InboundBuilder, Kind, Lanes, Member, Outcome, Reaction, Redaction, Rooms,
+        Said,
     },
     matrix_sdk::ruma::{
         events::room::message::{MessageType, RoomMessageEventContent},
@@ -383,16 +384,6 @@ async fn main() -> Result<()> {
     bot.run().await
 }
 
-/// The lines of a message that are commands (each starts with `!`), as written: the body as
-/// sent (a reply's quoted fallback has no such lines).
-fn command_lines(body: &str) -> Vec<&str> {
-    body.trim()
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with('!'))
-        .collect()
-}
-
 /// Whether the bot takes `event` (of `kind`) from its room: anything from the cleaning room.
 /// From any other room only a private chat of the sender's counts, as the one verdict says (or
 /// one the server could not say about yet: the handler asks again, `private::check`, with the
@@ -411,7 +402,7 @@ async fn takes(ctx: &BotContext, event: &Event, kind: Kind) -> bool {
                 .message_event()
                 .is_some_and(|ev| match &ev.content.msgtype {
                     MessageType::Image(_) => true,
-                    MessageType::Text(text) => !command_lines(&text.body).is_empty(),
+                    MessageType::Text(text) => !commands::COMMANDS.split(&text.body).is_empty(),
                     _ => false,
                 });
             acts_on && maybe_private(ctx, &event.room, &event.sender).await
@@ -487,6 +478,14 @@ async fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
                 async move { takes(&ctx, &event, kind).await }
             }
         }))
+        .commands(commands::COMMANDS)
+        .on_command({
+            let ctx = ctx.clone();
+            move |event: Event, command: Command| {
+                let ctx = ctx.clone();
+                async move { on_command(&ctx, event, command).await }
+            }
+        })
         .on_message({
             let ctx = ctx.clone();
             move |event: Event, said: Said| {
@@ -517,8 +516,27 @@ async fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
         })
 }
 
-/// Commands (every `!` line of a message) and pictures for the paper.
+/// Pictures for the paper (a message with commands goes to [`on_command`]).
 async fn on_message(ctx: &BotContext, event: Event, said: Said) -> Outcome {
+    if let Some(outcome) = from_private_chat(ctx, &event).await {
+        return outcome;
+    }
+    let room = &event.room;
+    // The resident, whichever of their accounts wrote (`directory`). `event.sender` stays the
+    // account, for the private-chat checks and for admin rights (`BotContext::acting`).
+    let ctx = ctx.acting_as(&event.sender);
+    let sender = ctx.person_account(&event.sender).await;
+    if let MessageType::Image(image) = said.msgtype() {
+        if let Err(e) = paper::image(&ctx, room, &sender, &event.event_id, image).await {
+            error!("Paper scan failed: {e}");
+        }
+    }
+    Outcome::Done
+}
+
+/// A message's commands (each line that starts with `!`, [`commands::COMMANDS`]): run one after
+/// the other, each once, and answered in one message.
+async fn on_command(ctx: &BotContext, event: Event, command: Command) -> Outcome {
     // An admin's `!` message in their direct chat (the console passed it, `console_commands_only`):
     // their commands, answered there.
     if !event.console {
@@ -532,26 +550,13 @@ async fn on_message(ctx: &BotContext, event: Event, said: Said) -> Outcome {
     // account, for the private-chat checks and for admin rights (`BotContext::acting`).
     let ctx = ctx.acting_as(&event.sender);
     let sender = ctx.person_account(&event.sender).await;
-    if let MessageType::Image(image) = said.msgtype() {
-        if let Err(e) = paper::image(&ctx, room, &sender, &event.event_id, image).await {
-            error!("Paper scan failed: {e}");
-        }
-        return Outcome::Done;
-    }
-    if !said.is_text() {
-        return Outcome::Done;
-    }
-    let cmd_lines = command_lines(said.raw_body());
-    if cmd_lines.is_empty() {
-        return Outcome::Done;
-    }
     let private = room.room_id() != ctx.room_id;
     let _operation = ctx.operations.lock().await;
 
-    let answer_to = answer_relation(&said, &event.event_id);
+    let answer_to = answer_relation(&command.said, &event.event_id);
 
     let mut replies: Vec<RoomMessageEventContent> = Vec::new();
-    for (index, line) in cmd_lines.into_iter().enumerate() {
+    for (index, (_, line)) in command.all().enumerate() {
         // Each command of a message runs at most once, also when it comes again after a
         // crash between two of them.
         let key = format!("{}:{index}", event.event_id);
