@@ -24,11 +24,21 @@ pub struct Person {
     /// once they chose (`directory::reconcile`).
     #[serde(default)]
     pub matrix_id: Option<String>,
-    /// Who this person is in the house's directory (the identity provider's
-    /// id of them, Authentik's `uuid`), once the bot matched them
-    /// (`directory`). `None`: never followed automatically.
+    /// Who this person is in the house's directory: their username (permanent),
+    /// once the bot matched them (`directory`). `None`: never followed
+    /// automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub directory_id: Option<String>,
+    pub directory_user: Option<String>,
+    /// The id an older image matched them by (the identity provider's, which
+    /// changed with the house directory): such a person is matched again by
+    /// their accounts, and until then no new person is added for anyone
+    /// (`directory::reconcile`). Cleared once they are matched.
+    #[serde(
+        rename = "directory_id",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub legacy_directory_id: Option<String>,
 }
 
 impl Person {
@@ -46,7 +56,8 @@ impl Person {
             display_name,
             active: true,
             matrix_id: Some(mxid.to_owned()),
-            directory_id: None,
+            directory_user: None,
+            legacy_directory_id: None,
         }
     }
     pub fn new_named(name: &str) -> Self {
@@ -55,7 +66,8 @@ impl Person {
             display_name: name.to_owned(),
             active: true,
             matrix_id: None,
-            directory_id: None,
+            directory_user: None,
+            legacy_directory_id: None,
         }
     }
     /// True when `s` matches this person's MXID or display name (case-insensitive).

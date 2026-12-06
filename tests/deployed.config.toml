@@ -47,14 +47,9 @@ allowed_groups = ["residents", "house-admins", "it-admins"]
 guests = true
 
 # One resident, one person in the plan, whichever of their Matrix accounts writes: the house
-# account and the other accounts an admin entered in the directory (docs/IDENTITY.md, "Other
-# Matrix accounts"). Read every 15 minutes with the read-only directory token.
+# account and their linked accounts. Read every 15 minutes with the read-only directory token.
 [directory]
-provider = "authentik"
-api_url = "https://login.example.org/api/v3"
-server_name = "example.org"
-localpart_attribute = "matrix_localpart"
-matrix_ids_attribute = "matrix_ids"
+url = "http://directory:8080"
 token_env = "DIRECTORY_TOKEN"
 
 # Every resident with a house account: their turns in a calendar of their own in the cloud,

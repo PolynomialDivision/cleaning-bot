@@ -159,7 +159,8 @@ impl Site {
         let mut req = Request::get(path)
             .header(PROXY_SECRET_HEADER, SECRET)
             .header(USER_HEADER, login)
-            .header(GROUPS_HEADER, "other|residents")
+            .header(UID_HEADER, format!("u-{}", login))
+            .header(GROUPS_HEADER, "other,residents")
             .header(NAME_HEADER, "Kim K.")
             .header(header::ACCEPT_LANGUAGE, "en");
         for (name, value) in extra {
@@ -217,7 +218,9 @@ async fn only_the_house_proxy_with_a_login_in_an_allowed_group_gets_in() {
             r = r.header(PROXY_SECRET_HEADER, s);
         }
         if let Some(u) = user {
-            r = r.header(USER_HEADER, u);
+            r = r
+                .header(USER_HEADER, u)
+                .header(UID_HEADER, format!("u-{}", u));
         }
         r.body(Body::empty()).unwrap()
     };
@@ -249,7 +252,7 @@ async fn only_the_house_proxy_with_a_login_in_an_allowed_group_gets_in() {
             "увійди",
         ),
         (
-            request(Some(SECRET), Some("alice"), "guests|residentsx", "en"),
+            request(Some(SECRET), Some("alice"), "guests,residentsx", "en"),
             StatusCode::FORBIDDEN,
             "may not see",
         ),
@@ -323,6 +326,7 @@ async fn in_the_house_a_guest_sees_the_plan_without_logging_in() {
             Request::get("/")
                 .header(PROXY_SECRET_HEADER, SECRET)
                 .header(USER_HEADER, "alice")
+                .header(UID_HEADER, format!("u-{}", "alice"))
                 .header(GROUPS_HEADER, "residents")
                 .body(Body::empty())
                 .unwrap(),
@@ -342,6 +346,7 @@ async fn back_from_the_login_the_visitor_goes_on_to_their_turns() {
         if let Some(user) = user {
             req = req
                 .header(USER_HEADER, user)
+                .header(UID_HEADER, format!("u-{}", user))
                 .header(GROUPS_HEADER, "residents");
         }
         req.body(Body::empty()).unwrap()
@@ -481,40 +486,50 @@ async fn the_visitors_own_turns_are_marked_and_nobody_elses() {
 
 #[tokio::test]
 async fn other_accounts_find_the_person_too() {
-    // Bob's plan account is on matrix.org; the directory lists it for his login.
-    let site = Site::new();
-    let (_, page) = site
-        .get_with(
-            "/me",
-            "bobby",
-            &[(MATRIX_IDS_HEADER, "@nobody:x.org, @bob:matrix.org")],
-        )
-        .await;
+    let resident = |name: &str, linked: &[&str]| mxbot_common::directory::Person {
+        id: format!("u-{name}"),
+        username: name.into(),
+        name: String::new(),
+        email: None,
+        active: true,
+        groups: ["residents".to_owned()].into(),
+        stay_until: None,
+        matrix: mxbot_common::directory::Matrix {
+            house: UserId::parse(format!("@{name}:example.org")).unwrap(),
+            linked: linked.iter().map(|l| UserId::parse(*l).unwrap()).collect(),
+            preferred: None,
+        },
+    };
+    // Bob's plan account is on matrix.org; the directory links it to his login. Carol's house
+    // account is linked to her plan account (`directory::person_account`).
+    let directory = Snapshot {
+        people: mxbot_common::directory::People::new(vec![
+            resident("bobby", &["@nobody:x.org", "@bob:matrix.org"]),
+            resident("carol", &["@carol:matrix.org"]),
+        ]),
+        groups: Default::default(),
+        generated_at: std::time::SystemTime::now(),
+    };
+    let site = Site::with(house(), Some(directory.clone()));
+    let (_, page) = site.get("/me", "bobby").await;
     assert!(!page.contains("can&#39;t find you"), "{page}");
     assert!(page.contains("class=\"h-card duty-card mine\""));
-    // Carol's house account is linked to her plan account (`directory::person_account`).
-    let carol = mxbot_common::directory::Person {
-        id: "u-carol".into(),
-        username: "carol".into(),
-        name: String::new(),
-        active: true,
-        accounts: vec![
-            UserId::parse("@carol:example.org").unwrap(),
-            UserId::parse("@carol:matrix.org").unwrap(),
-        ],
-        groups: ["residents".to_owned()].into(),
-        house: Some(UserId::parse("@carol:example.org").unwrap()),
-        links: vec![mxbot_common::directory::Link {
-            id: UserId::parse("@carol:matrix.org").unwrap(),
-        }],
-        choice: mxbot_common::directory::Choice::None,
-        stay_until: None,
-    };
-    let directory = Snapshot {
-        people: mxbot_common::directory::People::new(vec![carol]),
-        groups: Default::default(),
-        read_at: std::time::SystemTime::now(),
-    };
+    // Without the directory, or with another login for the id: the house account alone.
+    let (_, page) = Site::new().get("/me", "bobby").await;
+    assert!(page.contains("can&#39;t find you"), "{page}");
+    let (_, _, page) = site
+        .send(
+            Request::get("/me")
+                .header(PROXY_SECRET_HEADER, SECRET)
+                .header(USER_HEADER, "mallory")
+                .header(UID_HEADER, "u-bobby")
+                .header(GROUPS_HEADER, "residents")
+                .header(header::ACCEPT_LANGUAGE, "en")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert!(page.contains("can&#39;t find you"), "{page}");
     let site = Site::with(house(), Some(directory));
     let (_, page) = site.get("/people", "Carol").await;
     assert!(
@@ -803,6 +818,7 @@ async fn a_secret_close_to_the_right_one_is_still_wrong() {
         let req = Request::get("/")
             .header(PROXY_SECRET_HEADER, sent.as_str())
             .header(USER_HEADER, "alice")
+            .header(UID_HEADER, format!("u-{}", "alice"))
             .header(GROUPS_HEADER, "residents")
             .header(header::ACCEPT_LANGUAGE, "en")
             .body(Body::empty())
@@ -815,6 +831,7 @@ async fn a_secret_close_to_the_right_one_is_still_wrong() {
     let req = Request::get("/")
         .header("x-deals-proxy-secret", SECRET)
         .header(USER_HEADER, "alice")
+        .header(UID_HEADER, format!("u-{}", "alice"))
         .header(GROUPS_HEADER, "residents")
         .body(Body::empty())
         .unwrap();
@@ -824,10 +841,11 @@ async fn a_secret_close_to_the_right_one_is_still_wrong() {
 #[tokio::test]
 async fn no_allowed_groups_lets_nobody_with_a_login_in() {
     let site = site_with(&[], true, SECRET.as_bytes()).unwrap();
-    for groups in ["residents", "", "house-admins|it-admins"] {
+    for groups in ["residents", "", "house-admins,it-admins"] {
         let req = Request::get("/")
             .header(PROXY_SECRET_HEADER, SECRET)
             .header(USER_HEADER, "alice")
+            .header(UID_HEADER, format!("u-{}", "alice"))
             .header(GROUPS_HEADER, groups)
             .header(header::ACCEPT_LANGUAGE, "en")
             .body(Body::empty())

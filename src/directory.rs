@@ -1,15 +1,14 @@
-//! Who is who in the house's directory (its identity provider, `[directory]`): the people
-//! living here, keyed by the directory's id of them (Authentik's `uuid`), their Matrix
-//! accounts and their groups (mxbot-common `directory`).
+//! Who is who in the house directory (`[directory]`): the people living here, by their
+//! username (permanent), their Matrix accounts and their groups (mxbot-common `directory`).
 //!
 //! The plan keeps its own people (`domain::Person`) with one Matrix ID each, the address the
-//! bot writes to them at, and, once matched, the directory id (`Person::directory_id`). An
-//! event from any of a resident's recognised accounts (their house account, their links in
-//! `matrix_ids`, entered by an admin or proved, none in conflict) is handled as that person's
-//! (`person_account`); private chats with any of them count (`recognised`).
+//! bot writes to them at, and, once matched, the username (`Person::directory_user`). An
+//! event from any of a resident's recognised accounts (their house account and their linked
+//! ones, none in conflict) is handled as that person's (`person_account`); private chats with
+//! any of them count (`recognised`).
 //!
-//! Matching a person in the plan to the directory: by directory id first, else by one of the
-//! resident's recognised accounts; then the id is stored (`reconcile`). Nothing is merged:
+//! Matching a person in the plan to the directory: by username first, else by one of the
+//! resident's recognised accounts; then the username is stored (`reconcile`). Nothing is merged:
 //! when two people in the plan are one resident and both are in use (a group, a turn, a
 //! completion), both stay as they are and the admins are told once. An account two residents
 //! claim counts for neither.
@@ -20,7 +19,7 @@
 //! The directory is read at startup and every `refresh_minutes`. While it can't be read,
 //! the last answer stays for recognising accounts and nothing follows it (`reconcile`).
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, RwLock,
@@ -56,7 +55,7 @@ pub fn read(shared: &Shared) -> Option<Arc<Snapshot>> {
 /// Which person in the plan a resident is.
 #[derive(Debug)]
 pub enum Match<'a> {
-    /// Linked by the directory id before.
+    /// Linked by the username before.
     Anchored(&'a Person),
     /// Not linked yet, found by one of their accounts (the one in use, when there are more).
     Found(&'a Person),
@@ -66,15 +65,16 @@ pub enum Match<'a> {
 }
 
 /// The plan's active people who may be `resident`: linked to them, or not linked to anyone
-/// and with one of their recognised accounts.
+/// (an older image's link, `legacy_directory_id`, counts as none) and with one of their
+/// recognised accounts.
 fn candidates<'a>(state: &'a State, people: &People, resident: &Resident) -> Vec<&'a Person> {
     let accounts: Vec<&UserId> = people.accounts(resident).collect();
     state
         .persons
         .iter()
         .filter(|p| p.active)
-        .filter(|p| match p.directory_id.as_deref() {
-            Some(id) => id == resident.id,
+        .filter(|p| match p.directory_user.as_deref() {
+            Some(user) => user == resident.username,
             None => p
                 .matrix_id
                 .as_deref()
@@ -88,7 +88,7 @@ pub fn plan_person<'a>(state: &'a State, people: &People, resident: &Resident) -
     let found = candidates(state, people, resident);
     if let Some(anchored) = found
         .iter()
-        .find(|p| p.directory_id.as_deref() == Some(resident.id.as_str()))
+        .find(|p| p.directory_user.as_deref() == Some(resident.username.as_str()))
     {
         return Match::Anchored(anchored);
     }
@@ -132,7 +132,7 @@ pub fn split_people<'a>(state: &'a State, people: &People, resident: &Resident) 
 }
 
 /// The account the plan knows `user`'s person by: their address in the plan (the person
-/// linked to their directory id, or found by one of their accounts); else `user` itself
+/// linked to their username, or found by one of their accounts); else `user` itself
 /// (also when two people in the plan are theirs and both in use: nothing is merged).
 pub fn person_account(people: Option<&People>, state: &State, user: &UserId) -> OwnedUserId {
     let Some((people, resident)) = people.and_then(|p| Some((p, p.owner_of(user)?))) else {
@@ -154,7 +154,7 @@ pub fn person_account(people: Option<&People>, state: &State, user: &UserId) -> 
             match own {
                 Some(own)
                     if own.id != anchor.id
-                        && own.directory_id.is_none()
+                        && own.directory_user.is_none()
                         && crate::commands::person_has_activity(state, &own.id) =>
                 {
                     user.to_owned()
@@ -176,20 +176,21 @@ pub fn recognised(people: Option<&People>, user: &UserId) -> Vec<OwnedUserId> {
     people.accounts(resident).map(UserId::to_owned).collect()
 }
 
-/// Each resident's directory login (their username, which is also their Nextcloud user:
-/// `calendars`), by directory id and by each of their recognised accounts. Deactivated
-/// people have none; an account two residents claim counts for neither.
+/// Each active resident's directory login (their username, which is also their Nextcloud
+/// user: `calendars`), and the login of each of their recognised accounts. Deactivated people
+/// have none; an account two residents claim counts for neither.
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct Logins {
     by_account: HashMap<OwnedUserId, String>,
-    by_id: HashMap<String, String>,
+    active: HashSet<String>,
 }
 
 impl Logins {
-    /// The login of `person` in the plan: by their directory id, else by their address.
+    /// The login of `person` in the plan: their username while they are active, else the
+    /// login of their address.
     pub fn of(&self, person: &Person) -> Option<&String> {
-        if let Some(id) = person.directory_id.as_deref() {
-            return self.by_id.get(id);
+        if let Some(user) = person.directory_user.as_deref() {
+            return self.active.get(user);
         }
         let account = UserId::parse(person.matrix_id.as_deref()?).ok()?;
         self.by_account.get(&account)
@@ -201,7 +202,7 @@ impl Logins {
     /// Only the logins `keep` keeps (someone gone from the directory).
     pub fn retain(&mut self, keep: impl Fn(&String) -> bool) {
         self.by_account.retain(|_, l| keep(l));
-        self.by_id.retain(|_, l| keep(l));
+        self.active.retain(|l| keep(l));
     }
 }
 
@@ -209,7 +210,7 @@ impl FromIterator<(OwnedUserId, String)> for Logins {
     fn from_iter<I: IntoIterator<Item = (OwnedUserId, String)>>(iter: I) -> Self {
         Logins {
             by_account: iter.into_iter().collect(),
-            by_id: HashMap::new(),
+            active: HashSet::new(),
         }
     }
 }
@@ -217,8 +218,7 @@ impl FromIterator<(OwnedUserId, String)> for Logins {
 pub fn logins(people: &People) -> Logins {
     let mut out = Logins::default();
     for resident in people.active() {
-        out.by_id
-            .insert(resident.id.clone(), resident.username.clone());
+        out.active.insert(resident.username.clone());
         for account in people.accounts(resident) {
             out.by_account
                 .insert(account.to_owned(), resident.username.clone());
@@ -229,28 +229,14 @@ pub fn logins(people: &People) -> Logins {
 
 /// The reader for `cfg`; `None` (logged) when it can't be set up, and every Matrix account is
 /// a person of its own.
-pub fn open(ctx: &BotContext, cfg: &DirectorySection) -> Option<Directory> {
-    match UserId::parse(ctx.config.matrix.user_id.as_str())
-        .map_err(anyhow::Error::from)
-        .and_then(|me| Directory::new(&cfg.reader, &me))
-    {
+pub fn open(cfg: &DirectorySection) -> Option<Directory> {
+    match Directory::new(&cfg.reader) {
         Ok(d) => Some(d),
         Err(e) => {
             warn!("Directory: {e:#}; every Matrix account is a person of its own");
             None
         }
     }
-}
-
-/// The groups a read asks about: who lives here (`residents_group`, each of them) and every
-/// group's `directory_group`.
-pub fn wanted_groups(state: &State, cfg: &DirectorySection) -> BTreeSet<String> {
-    state
-        .cleaning_groups
-        .iter()
-        .filter_map(|g| g.directory_group.clone())
-        .chain(cfg.residents_groups.iter().cloned())
-        .collect()
 }
 
 /// Read the directory now and every `refresh_minutes` into `ctx.directory` (and the logins
@@ -273,8 +259,7 @@ pub async fn run(
     alive.expect_every(cfg.reader.refresh());
     let mut reported: Option<BTreeSet<String>> = None;
     loop {
-        let wanted = wanted_groups(&*ctx.state.lock().await, &cfg);
-        match directory.snapshot(&wanted).await {
+        match directory.snapshot().await {
             Ok(snapshot) => {
                 alive.ok();
                 // `[security] admin_groups`: house accounts only, while this read may be used.

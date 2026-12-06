@@ -62,15 +62,13 @@ materialize_weeks = 26
 # fill_strategy = "round_robin"
 
 # ── The house directory (optional) ────────────────────────────────────────────
-# Who lives here, their Matrix accounts and groups, from the house's directory
-# (Authentik), read every refresh_minutes with a read-only token (view users and
-# groups) from the environment variable token_env. One resident, one person in the
-# plan, whichever of their accounts writes: their house account
-# @<login>:<server_name> (default: the bot's own server; or the localpart in
-# localpart_attribute) and the Matrix IDs in matrix_ids_attribute (entered by an
-# admin or proved with a link code). Their chosen account (matrix_preferred)
-# becomes their address. Admins are [security] admin_users only, never another
-# account of theirs. An account two people claim counts for neither.
+# Who lives here, their Matrix accounts and groups, from the house directory
+# (GET /v1/snapshot), read every refresh_minutes with a read-only token from the
+# environment variable token_env. One resident, one person in the plan, whichever
+# of their accounts writes: their house account and their linked accounts. Their
+# preferred account (else their house account) becomes their address. Admins are
+# [security] admin_users only, never another account of theirs. An account two
+# people claim counts for neither.
 #
 # residents_group: who lives here, one group or a list of groups: living here is
 # being in ANY of them (the full members, "residents", and people who live here
@@ -87,11 +85,7 @@ materialize_weeks = 26
 # Without this section every account is a person of its own.
 #
 # [directory]
-# provider    = "authentik"
-# api_url     = "https://login.example.org/api/v3"
-# server_name = "example.org"
-# localpart_attribute  = "matrix_localpart"
-# matrix_ids_attribute = "matrix_ids"
+# url             = "http://directory:8080"
 # token_env       = "DIRECTORY_TOKEN"
 # refresh_minutes = 15
 # stale_after_minutes = 60
@@ -117,7 +111,7 @@ materialize_weeks = 26
 # ── The website (optional) ────────────────────────────────────────────────────
 # The plan in a browser for residents on the house network, read only (README "The
 # website"). Only behind the reverse proxy with the house's login (forward auth), which
-# sets X-House-User / X-House-Groups / X-House-Name / X-House-Matrix-Ids and the secret
+# sets X-House-Uid / X-House-User / X-House-Groups (and X-House-Name) and the secret
 # header X-Cleaning-Proxy-Secret: the value of the environment variable
 # CLEANING_PROXY_SECRET (at least 32 characters; required when enabled).
 #

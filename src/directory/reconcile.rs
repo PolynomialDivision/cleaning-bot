@@ -1,17 +1,20 @@
 //! The plan follows the house's directory (`[directory]`), once per good read:
 //!
-//! 1. **Link**: each resident's person in the plan is found by the directory id, else by one
-//!    of their recognised accounts, and the id is stored (`PersonDirectoryLinked`). Two people
-//!    in the plan that are one resident and both in use: nothing is merged, the admins are
-//!    told once.
-//! 2. **Address**: a resident who chose an account (`Contact::Chosen`) is written to there:
-//!    the person's Matrix ID moves to it (`PersonMatrixLinked`), unless another person in the
-//!    plan has it (the admins are told once). Not chosen, or chosen wrongly: it stays.
+//! 1. **Link**: each resident's person in the plan is found by the username, else by one of
+//!    their recognised accounts, and the username is stored (`PersonDirectoryUser`). Two
+//!    people in the plan that are one resident and both in use: nothing is merged, the admins
+//!    are told once.
+//! 2. **Address**: each resident is written to at their address (`Contact::Chosen`: the
+//!    preferred account, else the house account): the person's Matrix ID moves to it
+//!    (`PersonMatrixLinked`), unless another person in the plan has it (the admins are told
+//!    once). An unusable preference: it stays.
 //! 3. **Join**: a group with a `directory_group` (a kitchen) takes in that group's members
 //!    (who live here too, when `residents_group` is set: in one of its groups, full members
 //!    and subtenants alike), the way an admin's
-//!    `!member add` does. Someone not in the plan yet is added by directory id with their
-//!    chosen account, else their house account, as the address.
+//!    `!member add` does. Someone not in the plan yet is added by username with their
+//!    address. Nobody is added while a person an older image linked by the identity
+//!    provider's id (`legacy_directory_id`) and in a group is not matched again: until their
+//!    accounts are linked in the directory they would look new (the admins are told once).
 //! 4. **Leave**: a linked person who no longer lives here (in none of `residents_group`'s
 //!    groups: moved out, deactivated, gone from the directory) leaves every group; one no
 //!    longer in a group's `directory_group`
@@ -32,7 +35,7 @@
 //! directory still says so (the digest is in the notice and in `!directory`). The first
 //! departures after following began (a fresh upgrade, or `residents_group` switched on or
 //! changed so that someone more may leave: `DirectoryMemory::reviewed`, [`Rules::reviewed_by`])
-//! are all held that way, however few. People in the plan without a directory id are never
+//! are all held that way, however few. People in the plan without a username are never
 //! touched.
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -148,6 +151,8 @@ pub struct Round {
     pub notices: Vec<String>,
     /// The plan changed (joins, departures, addresses): plan and selectors are refreshed.
     pub plan_changed: bool,
+    /// The key of the notice about people linked before and not matched again, while it lasts.
+    legacy_told: Option<String>,
 }
 
 /// How many departures one round may carry out of `group`: `max(2, 20 %)` of its active
@@ -247,10 +252,10 @@ fn departures(
     let complete = follow || rules.residents_groups.is_empty();
     if follow {
         for person in state.persons.iter().filter(|p| p.active) {
-            let Some(id) = person.directory_id.as_deref() else {
+            let Some(user) = person.directory_user.as_deref() else {
                 continue;
             };
-            let resident = people.by_id(id);
+            let resident = people.by_username(user);
             if resident.is_some_and(|r| r.active && rules.lives_here(r)) {
                 continue;
             }
@@ -276,14 +281,14 @@ fn departures(
             continue;
         }
         for person_id in &group.member_ids {
-            let Some(id) = state
+            let Some(user) = state
                 .person_by_id(person_id)
                 .filter(|p| p.active)
-                .and_then(|p| p.directory_id.as_deref())
+                .and_then(|p| p.directory_user.as_deref())
             else {
                 continue;
             };
-            if !is_in(people.by_id(id), wanted) {
+            if !is_in(people.by_username(user), wanted) {
                 out.entry((person_id.clone(), group.id.clone()))
                     .or_insert_with(|| Why::NotInGroup(wanted.to_owned()));
             }
@@ -316,11 +321,12 @@ pub fn round(
     link(state, people, &mut told, &mut out);
     addresses(state, people, &mut told, &mut out);
     joins(ctx, state, snapshot, rules, &mut out);
+    told.extend(out.legacy_told.take());
 
     // Departures: what two good reads in a row ask for.
     let (wanted, complete) = departures(state, snapshot, rules);
     let now_missing: BTreeSet<DirectoryDeparture> = wanted.keys().cloned().collect();
-    let read_at = DateTime::<Utc>::from(snapshot.read_at);
+    let read_at = DateTime::<Utc>::from(snapshot.generated_at);
     let in_a_row = state.directory.missing_at.is_some_and(|before| {
         before < read_at
             && (read_at - before)
@@ -405,9 +411,9 @@ fn link(state: &mut State, people: &People, told: &mut BTreeSet<String>, out: &m
             _ => None,
         };
         if let Some(person_id) = found {
-            match state.apply_event(DomainEvent::PersonDirectoryLinked {
+            match state.apply_event(DomainEvent::PersonDirectoryUser {
                 person_id: person_id.clone(),
-                directory_id: resident.id.clone(),
+                username: resident.username.clone(),
             }) {
                 Ok(()) => {
                     info!(person = %person_id, login = %resident.username, "Directory: linked")
@@ -419,7 +425,7 @@ fn link(state: &mut State, people: &People, told: &mut BTreeSet<String>, out: &m
         if split.len() > 1 {
             let key = format!(
                 "split:{}:{}",
-                resident.id,
+                resident.username,
                 split
                     .iter()
                     .map(|p| p.id.as_str())
@@ -445,7 +451,7 @@ fn link(state: &mut State, people: &People, told: &mut BTreeSet<String>, out: &m
     }
 }
 
-/// Step 2: the address of each linked person follows their chosen account.
+/// Step 2: the address of each linked person follows their address in the directory.
 fn addresses(state: &mut State, people: &People, told: &mut BTreeSet<String>, out: &mut Round) {
     for resident in people.active() {
         let Contact::Chosen(chosen) = people.contact(resident) else {
@@ -463,10 +469,10 @@ fn addresses(state: &mut State, people: &People, told: &mut BTreeSet<String>, ou
             .iter()
             .find(|p| p.matrix_id.as_deref() == Some(chosen.as_str()))
         {
-            let key = format!("address:{}:{chosen}", resident.id);
+            let key = format!("address:{}:{chosen}", resident.username);
             if !state.directory.told.contains(&key) {
                 out.notices.push(format!(
-                    "⚠️ {} chose {} for the house, but that account is another person in the \
+                    "⚠️ {} uses {} for the house, but that account is another person in the \
                      plan ({}). They stay at {} until an admin sorts it out.",
                     resident_name(resident),
                     crate::view::user_id_link(chosen.as_str()),
@@ -484,7 +490,7 @@ fn addresses(state: &mut State, people: &People, told: &mut BTreeSet<String>, ou
             matrix_id: chosen.to_string(),
         }) {
             Ok(()) => {
-                info!(person = %person_id, from = ?old, to = %chosen, "Directory: the address follows the chosen account");
+                info!(person = %person_id, from = ?old, to = %chosen, "Directory: the address follows the directory");
                 // Their welcome was had, whichever account had it.
                 if old
                     .as_deref()
@@ -502,6 +508,9 @@ fn addresses(state: &mut State, people: &People, told: &mut BTreeSet<String>, ou
 /// Step 3: the members of each followed directory group join its cleaning group.
 fn joins(ctx: &BotContext, state: &mut State, snapshot: &Snapshot, rules: &Rules, out: &mut Round) {
     let people = &snapshot.people;
+    if unmatched_legacy(state, out) {
+        return;
+    }
     let followed: Vec<(GroupId, String)> = state
         .cleaning_groups
         .iter()
@@ -540,8 +549,48 @@ fn joins(ctx: &BotContext, state: &mut State, snapshot: &Snapshot, rules: &Rules
     }
 }
 
-/// `resident`'s person in the plan, made when there is none: their chosen account, else their
-/// house account, as the address. `None` when it can't be told who they are (several people
+/// Whether a person an older image linked (`legacy_directory_id`), active and in a group, is
+/// not matched again yet: then nobody is added (they would look new). The admins hear once
+/// who it is.
+fn unmatched_legacy(state: &State, out: &mut Round) -> bool {
+    let waiting: Vec<&crate::domain::Person> = state
+        .persons
+        .iter()
+        .filter(|p| p.active && p.legacy_directory_id.is_some() && p.directory_user.is_none())
+        .filter(|p| {
+            state
+                .cleaning_groups
+                .iter()
+                .any(|g| g.member_ids.contains(&p.id))
+        })
+        .collect();
+    if waiting.is_empty() {
+        return false;
+    }
+    let ids: Vec<&str> = waiting.iter().map(|p| p.id.as_str()).collect();
+    warn!(
+        people = waiting.len(),
+        "Directory: people linked before are not matched again; nobody is added"
+    );
+    let key = format!("legacy:{}", ids.join(","));
+    if !state.directory.told.contains(&key) {
+        let who: Vec<String> = waiting
+            .iter()
+            .map(|p| crate::commands::person_label(p))
+            .collect();
+        out.notices.push(format!(
+            "⏸️ The directory doesn't know {} by their Matrix account yet (linked before the \
+             directory changed). Until it does, nobody new joins a group: link their account \
+             in the directory, or take them out of their groups (!member remove) if they \
+             moved out.",
+            who.join(", ")
+        ));
+    }
+    out.legacy_told = Some(key);
+    true
+}
+
+/// `resident`'s person in the plan, made when there is none: their address. `None` when it can't be told who they are (several people
 /// in use, or no account to write to them at).
 fn person_for(state: &mut State, people: &People, resident: &Resident) -> Option<PersonId> {
     let (person, linked) = match plan_person(state, people, resident) {
@@ -555,22 +604,18 @@ fn person_for(state: &mut State, people: &People, resident: &Resident) -> Option
             return Some(id);
         }
         return state
-            .apply_event(DomainEvent::PersonDirectoryLinked {
+            .apply_event(DomainEvent::PersonDirectoryUser {
                 person_id: id.clone(),
-                directory_id: resident.id.clone(),
+                username: resident.username.clone(),
             })
             .ok()
             .map(|()| id);
     }
-    let account: Option<OwnedUserId> = people
-        .contact(resident)
-        .account()
-        .map(ToOwned::to_owned)
-        .or_else(|| resident.house.clone());
-    let Some(account) = account else {
-        warn!(login = %resident.username, "Directory: no Matrix account to add them with");
+    let Contact::Chosen(account) = people.contact(resident) else {
+        warn!(login = %resident.username, "Directory: their preferred account can't be used; not added");
         return None;
     };
+    let account: OwnedUserId = account.to_owned();
     if state.person_by_matrix_id(account.as_str()).is_some() {
         // Someone else in the plan (another resident's, or no longer active).
         warn!(login = %resident.username, %account, "Directory: their account is another person in the plan; not added");
@@ -584,9 +629,9 @@ fn person_for(state: &mut State, people: &People, resident: &Resident) -> Option
             matrix_id: Some(account.to_string()),
         })
         .and_then(|()| {
-            state.apply_event(DomainEvent::PersonDirectoryLinked {
+            state.apply_event(DomainEvent::PersonDirectoryUser {
                 person_id: person_id.clone(),
-                directory_id: resident.id.clone(),
+                username: resident.username.clone(),
             })
         });
     if let Err(e) = created {
@@ -880,7 +925,7 @@ async fn status(ctx: &BotContext, cfg: &DirectorySection, snapshot: Option<&Snap
     let linked = state
         .persons
         .iter()
-        .filter(|p| p.active && p.directory_id.is_some())
+        .filter(|p| p.active && p.directory_user.is_some())
         .count();
     lines.push(format!(
         "{linked} people in the plan are linked to the directory."

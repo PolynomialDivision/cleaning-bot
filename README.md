@@ -401,29 +401,29 @@ in the cleaning room.
 
 ### The house directory: who lives here (`[directory]`)
 
-With `[directory]` the bot reads the house's directory (Authentik, a
+With `[directory]` the bot reads the house directory (`GET /v1/snapshot`, a
 read-only token) at startup and every 15 minutes. It is the one source of
 who lives here, their Matrix accounts and their groups; the plan keeps only
 its own history.
 
 **One person per resident.** A resident's recognised accounts are their house
-account (`@<login>:<server_name>`) and their linked accounts (`matrix_ids`,
-full Matrix IDs an admin entered or they proved themselves with a link code).
+account and their linked accounts (linked in Matrix through plenum-bot's
+`!link`, or by an admin).
 Commands, reactions and undos from any of them count as the same person in
 the plan: no second person, no second place in a rotation. The plan finds its
-person for a resident by the directory id (Authentik's `uuid`) once it has
-stored it, else by one of their accounts, and then stores the id (the event
-log says `person_directory_linked`). Before the bot makes a new person for an
+person for a resident by their username (permanent in the directory) once it
+has stored it, else by one of their accounts, and then stores the username
+(the event log says `person_directory_user`). Before the bot makes a new person for an
 account (a welcome, `!join`, `!member add @…`), the account's resident is
 looked up: their person is used if there is one.
 
 **The address.** Mentions, reminders and turn notices go to the person's
-address in the plan. Once the resident chooses an account for the house
-(`matrix_preferred`: their house account or one of their links), the address
+address in the plan: the resident's preferred account in the directory (one of
+their links), else their house account. When it changes, the address
 moves there (`person_matrix_linked` in the log); private chats the bot opened
 for an older account keep working, a chat with any recognised account counts
 (each account in one must itself be in the cleaning room, see Private chats).
-Not chosen, or a choice that can't be used: the address stays where it is.
+A preference that can't be used: the address stays where it is.
 
 **Who lives here.** `residents_group` names the directory groups of everyone
 who lives here, one name or a list: in the house `["residents", "subtenants"]`
@@ -437,8 +437,15 @@ An older config with one name (`residents_group = "residents"`) still works;
 deactivated, or deleted) leaves every cleaning group once two good reads in a
 row say so, the way `!member remove` does it: this week's turn stays, later
 ones are handed on, completions, statistics and the log stay. The admins get
-one message per person. Someone in the plan without a directory id (a name
+one message per person. Someone in the plan without a username (a name
 without Matrix, an account the directory doesn't know) is never touched.
+
+**After the identity provider changed** (the house directory replaced it, with new
+ids; usernames and Matrix IDs stay): people an older image linked by the old id
+(`directory_id` in the state) are matched again by their accounts. While one of
+them who is in a group isn't found (their linked account is not in the directory
+yet), nobody new joins a group (they would come back as a second person), and the
+admins are told once who it is.
 Switch `residents_group` on once the first reads have linked everyone (and
 the first departures are held anyway, see Guards).
 
@@ -446,7 +453,7 @@ the first departures are held anyway, see Guards).
 follow a group of the directory: its members (who live here, when
 `residents_group` is named: a subtenant of kitchen 3 joins kitchen 3 like a
 resident) join it the way `!member add` does, someone not in the plan yet is added with their
-chosen account, or with their house account when they haven't chosen;
+address;
 someone no longer in it leaves after two reads, as above. Nobody joins or
 leaves such a group with `!join`, `!leave` or a selector (an admin's `!member
 remove` is undone by the next read: change the directory instead).
@@ -600,13 +607,13 @@ else German (`src/lang.rs`, with mxbot-common's `web::lang`).
   the same schedule snapshot as the plan, the PDF and the calendars, under the
   bot's own state lock: nothing on the website can differ from Matrix, and
   nothing can be changed there. ✅, `!sos` and swaps stay in Matrix.
-- **Only behind the house login.** The reverse proxy (Caddy with
-  Authentik's forward auth) sends `X-House-User`, `X-House-Groups`
-  (`|`-separated), `X-House-Name`, `X-House-Matrix-Ids` and the secret header
+- **Only behind the house login.** The reverse proxy (Caddy with the house's
+  forward auth) sends `X-House-Uid`, `X-House-User`, `X-House-Groups`
+  (comma-separated), optionally `X-House-Name` and `X-House-Email`, and the secret header
   `X-Cleaning-Proxy-Secret`, whose value is the environment variable
   `CLEANING_PROXY_SECRET` (at least 32 characters; the bot refuses to start
   without it while `[web]` is on). No or a wrong secret: 403 (compared in
-  constant time); no login: 401; not in `allowed_groups`: 403. An empty
+  constant time); no login or id (or one sent twice): 401; not in `allowed_groups`: 403. An empty
   `allowed_groups` lets nobody with a login in (until 2026-10-30: everyone).
   The check is mxbot-common's `web::ForwardAuth`, the same as the deals
   website's.
@@ -622,10 +629,9 @@ else German (`src/lang.rs`, with mxbot-common's `web::lang`).
   only sends them on to `/me`.
 - **Who you are:** your house account `@<login>:<the bot's server>`
   (`mxbot_common::web::house_account`: a login that is no plain localpart has
-  none; Authentik's `matrix_localpart` is not in the headers, so a renamed
-  resident is their new login's account here) or one
-  of the accounts in `X-House-Matrix-Ids`, the person the plan knows them
-  by (see *The house directory*). Someone the plan doesn't know sees
+  none) or one of your linked accounts, which the directory's last read has
+  for your id (`X-House-Uid`, when it names the same login), the person the
+  plan knows them by (see *The house directory*). Someone the plan doesn't know sees
   everything, just without "you". Display names only, never Matrix IDs, and
   never anything to subscribe to (`/me` points to `!ical`).
 - **Its own listener** (`bind_addr`, default `0.0.0.0:8080`).

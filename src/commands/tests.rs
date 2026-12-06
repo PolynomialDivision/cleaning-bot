@@ -6443,19 +6443,21 @@ async fn each_group_can_have_its_own_printable_plan() {
 
 #[tokio::test]
 async fn another_account_of_a_resident_acts_as_them_but_an_admins_is_no_admin() {
-    use mxbot_common::directory::{Choice, Link, People, Person as Resident, Snapshot};
+    use mxbot_common::directory::{Matrix, People, Person as Resident, Snapshot};
     let id = |s: &str| OwnedUserId::try_from(s).unwrap();
     let resident = |login: &str, house: OwnedUserId, other: &str| Resident {
         id: format!("u-{login}"),
         username: login.into(),
         name: String::new(),
+        email: None,
         active: true,
-        accounts: vec![house.clone(), id(other)],
         groups: Default::default(),
-        house: Some(house),
-        links: vec![Link { id: id(other) }],
-        choice: Choice::None,
         stay_until: None,
+        matrix: Matrix {
+            house,
+            linked: vec![id(other)],
+            preferred: None,
+        },
     };
     let mut state = State::default();
     state.persons.push(Person::new_matrix("@anna:example.org"));
@@ -6466,7 +6468,7 @@ async fn another_account_of_a_resident_acts_as_them_but_an_admins_is_no_admin() 
             resident("admin", admin.clone(), "@admin:matrix.org"),
         ]),
         groups: Default::default(),
-        read_at: std::time::SystemTime::now(),
+        generated_at: std::time::SystemTime::now(),
     }));
     assert_eq!(
         ctx.person_account(&id("@anna:matrix.org")).await,

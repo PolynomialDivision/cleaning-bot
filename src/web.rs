@@ -10,10 +10,10 @@
 //! the login, then `[web] allowed_groups` (empty: nobody).
 //!
 //! Who they are in the plan: their house account (`@<login>:<the bot's server>`,
-//! `mxbot_common::web::house_account`) or one of their linked accounts in the directory
-//! (`matrix_ids`, X-House-Matrix-Ids), each resolved like a Matrix event from it with the bot's
-//! last read of the directory (`directory::person_account`: their person by directory id,
-//! else by a recognised account). Someone the plan doesn't know sees every page, just
+//! `mxbot_common::web::house_account`) or one of their linked accounts, which the bot's last
+//! read of the directory has for their id (X-House-Uid; `accounts_of`), each resolved like a
+//! Matrix event from it (`directory::person_account`: their person by username, else by a
+//! recognised account). Someone the plan doesn't know sees every page, just
 //! without "you".
 //!
 //! Every page is built from one schedule snapshot (`schedule::build_schedule_from`), taken
@@ -57,7 +57,7 @@ use render::{GroupInfo, Plan};
 /// The proxy's headers (`mxbot_common::web`), for the tests' requests.
 #[cfg(test)]
 use forward_auth::{
-    house_account as matrix_id, GROUPS_HEADER, MATRIX_IDS_HEADER, NAME_HEADER, USER_HEADER,
+    house_account as matrix_id, GROUPS_HEADER, NAME_HEADER, UID_HEADER, USER_HEADER,
 };
 pub const PROXY_SECRET_HEADER: &str = "x-cleaning-proxy-secret";
 /// The environment variable with the proxy's secret.
@@ -206,7 +206,7 @@ pub async fn serve(web: Web) -> Result<()> {
 /// Someone the proxy let through.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Visitor {
-    /// Their house account first, then their other accounts (X-House-Matrix-Ids).
+    /// Their house account first, then their linked accounts (from the directory's snapshot).
     pub accounts: Vec<OwnedUserId>,
     /// Their name at the login (X-House-Name, else the login); empty for a guest.
     pub name: String,
@@ -260,6 +260,23 @@ fn proxy_secret_ok(headers: &HeaderMap, secret: &[u8]) -> bool {
         .is_some_and(|sent| forward_auth::secret_eq(sent.as_bytes(), secret))
 }
 
+/// The visitor's accounts: their house account first, then the ones the directory links to
+/// them (found by their id, when it names the same login and they are active; none in
+/// conflict). Without a read of the directory, or not in it: the house account alone.
+fn accounts_of(
+    person: &forward_auth::WebPerson,
+    snapshot: Option<&mxbot_common::directory::Snapshot>,
+) -> Vec<OwnedUserId> {
+    let found = snapshot.and_then(|s| {
+        let r = s.people.by_id(&person.uid)?;
+        (r.active && r.username == person.login).then_some((s, r))
+    });
+    match found {
+        Some((s, r)) => s.people.accounts(r).map(ToOwned::to_owned).collect(),
+        None => person.house_account.iter().cloned().collect(),
+    }
+}
+
 fn visitor(headers: &HeaderMap, query: Option<&str>, web: &Web) -> Result<Visitor, Refused> {
     let frame = Frame::of(headers, query);
     match web.auth.identify(headers) {
@@ -271,7 +288,7 @@ fn visitor(headers: &HeaderMap, query: Option<&str>, web: &Web) -> Result<Visito
             frame,
         }),
         Ok(forward_auth::Visitor::Person(person)) => Ok(Visitor {
-            accounts: person.accounts,
+            accounts: accounts_of(&person, directory::read(&web.directory).as_deref()),
             name: person.name,
             guest: false,
             frame,

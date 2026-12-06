@@ -326,9 +326,7 @@ mod tests {
         assert_eq!(config.web.allowed_groups, ["residents"]);
         let directory = include_str!("../config.example.toml")
             .replace("# [directory]", "[directory]")
-            .replace("# provider", "provider")
-            .replace("# api_url", "api_url")
-            .replace("# server_name", "server_name");
+            .replace("# url ", "url ");
         let section = toml::from_str::<Config>(&directory)
             .unwrap()
             .directory
@@ -343,11 +341,7 @@ mod tests {
             .residents_groups;
         assert_eq!(residents, ["residents", "subtenants"]);
         let d = section.reader;
-        assert_eq!(
-            d.provider,
-            mxbot_common::directory::DirectoryProvider::Authentik
-        );
-        assert_eq!(d.matrix_ids_attribute, "matrix_ids");
+        assert_eq!(d.url, "http://directory:8080");
         assert_eq!(d.token_env, "DIRECTORY_TOKEN");
         assert_eq!(d.refresh_minutes, 15);
         assert!(toml::from_str::<Config>(&directory)
@@ -392,9 +386,7 @@ mod tests {
     #[test]
     fn the_directory_section_takes_the_residents_group_and_refuses_typos() {
         let section = |extra: &str| {
-            toml::from_str::<DirectorySection>(&format!(
-                "provider = \"authentik\"\napi_url = \"https://login.example.org/api/v3\"\n{extra}"
-            ))
+            toml::from_str::<DirectorySection>(&format!("url = \"http://directory:8080\"\n{extra}"))
         };
         let groups = |extra: &str| section(extra).unwrap().residents_groups;
         // Off unless named: an upgrade starts no departures by itself.

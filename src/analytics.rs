@@ -152,11 +152,17 @@ pub enum DomainEvent {
         person_id: PersonId,
         matrix_id: String,
     },
-    /// The person is this person in the house's directory (`directory`):
-    /// matched by one of their accounts, once.
+    /// Written by older images: the identity provider's id of the person.
+    /// Kept so old event logs read; applying it changes nothing.
     PersonDirectoryLinked {
         person_id: PersonId,
         directory_id: String,
+    },
+    /// The person is this user in the house's directory (`directory`):
+    /// matched by one of their accounts, once.
+    PersonDirectoryUser {
+        person_id: PersonId,
+        username: String,
     },
     /// A group's cleaning rhythm changed (how often, how the week is split).
     RhythmSet {

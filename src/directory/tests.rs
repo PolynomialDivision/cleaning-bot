@@ -10,7 +10,7 @@ use std::{
 
 use chrono::Utc;
 use mxbot_common::{
-    directory::{Choice, Link, People, Person as Resident, Snapshot},
+    directory::{Matrix, People, Person as Resident, Snapshot},
     matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, UserId},
 };
 use tokio::sync::Mutex;
@@ -35,35 +35,37 @@ fn id(s: &str) -> OwnedUserId {
 }
 
 /// A resident as the directory reads them: house account `@<username>:house.org`, in
-/// `residents`, nothing chosen.
+/// `residents`, no links (so the house account is their address).
 struct R(Resident);
 
 impl R {
     fn new(uuid: &str, username: &str) -> R {
-        let house = id(&format!("@{username}:house.org"));
         R(Resident {
             id: uuid.to_owned(),
             username: username.to_owned(),
             name: String::new(),
+            email: None,
             active: true,
-            accounts: vec![house.clone()],
             groups: BTreeSet::from(["residents".to_owned()]),
-            house: Some(house),
-            links: Vec::new(),
-            choice: Choice::None,
             stay_until: None,
+            matrix: Matrix {
+                house: id(&format!("@{username}:house.org")),
+                linked: Vec::new(),
+                preferred: None,
+            },
         })
     }
 
-    /// A link (`matrix_ids`: an admin entered it or the person proved it, the same).
+    /// A linked account.
     fn link(mut self, account: &str) -> R {
-        self.0.accounts.push(id(account));
-        self.0.links.push(Link { id: id(account) });
+        self.0.matrix.linked.push(id(account));
         self
     }
 
+    /// Their preferred account (the house account: none).
     fn chose(mut self, account: &str) -> R {
-        self.0.choice = Choice::Account(id(account));
+        let account = id(account);
+        self.0.matrix.preferred = (account != self.0.matrix.house).then_some(account);
         self
     }
 
@@ -103,7 +105,7 @@ fn snapshot(residents: Vec<R>, at: SystemTime) -> Snapshot {
         .into_iter()
         .map(str::to_owned)
         .collect(),
-        read_at: at,
+        generated_at: at,
     }
 }
 
@@ -142,8 +144,7 @@ fn context(state: State) -> (BotContext, PathBuf) {
         materialize_weeks = 4
 
         [directory]
-        provider = "authentik"
-        api_url = "https://login.house.org/api/v3"
+        url = "http://directory:8080"
     "#,
     )
     .unwrap();
@@ -172,7 +173,7 @@ fn context(state: State) -> (BotContext, PathBuf) {
 /// Add a person with `mxid` (linked to `uuid`, if given) to `groups`.
 fn add(state: &mut State, mxid: &str, uuid: Option<&str>, groups: &[&GroupId]) -> PersonId {
     let mut p = Person::new_matrix(mxid);
-    p.directory_id = uuid.map(str::to_owned);
+    p.directory_user = uuid.map(str::to_owned);
     let pid = p.id.clone();
     state.persons.push(p);
     for g in groups {
@@ -276,7 +277,7 @@ fn a_resident_with_a_house_and_an_external_account_is_one_person() {
     plan(&mut state);
     let (ctx, _) = context(State::default());
     let t0 = SystemTime::now();
-    let dir = || vec![R::new("u-anna", "anna").link("@anna:matrix.org")];
+    let dir = || vec![R::new("anna", "anna").link("@anna:matrix.org")];
     let read = snapshot(dir(), t0);
 
     // Before the link: the house account acts as the matrix.org one.
@@ -287,25 +288,25 @@ fn a_resident_with_a_house_and_an_external_account_is_one_person() {
     let before = state.persons.len();
     let out = round(&ctx, &mut state, &read, &rules(), t0);
     assert_eq!(
-        person(&state, &anna).directory_id.as_deref(),
-        Some("u-anna")
+        person(&state, &anna).directory_user.as_deref(),
+        Some("anna")
     );
     assert_eq!(
         logged(&state, |e| matches!(
             e,
-            DomainEvent::PersonDirectoryLinked { .. }
+            DomainEvent::PersonDirectoryUser { .. }
         )),
         1
     );
     assert!(out.notices.is_empty(), "{out:?}");
-    // C: nothing chosen, the address stays.
+    // C: no preferred account: the house account is the address.
     assert_eq!(
         person(&state, &anna).matrix_id.as_deref(),
-        Some("@anna:matrix.org")
+        Some("@anna:house.org")
     );
-    // Joining from the house account: the same person, never a second.
-    let account = person_account(Some(&read.people), &state, &id("@anna:house.org"));
-    assert_eq!(account, id("@anna:matrix.org"));
+    // Joining from the linked account: the same person, never a second.
+    let account = person_account(Some(&read.people), &state, &id("@anna:matrix.org"));
+    assert_eq!(account, id("@anna:house.org"));
     crate::commands::join_group(&ctx, &mut state, account.as_str(), &floor)
         .unwrap()
         .unwrap();
@@ -317,11 +318,16 @@ fn a_resident_with_a_house_and_an_external_account_is_one_person() {
     let out = round(&ctx, &mut state, &snapshot(dir(), t1), &rules(), t1);
     assert_eq!(out, Round::default());
     assert_eq!(state.event_log.len(), log);
-    // Once linked, found by the id even when the account is no longer listed.
-    let read = snapshot(vec![R::new("u-anna", "anna")], t0 + 30 * MIN);
+    // Once linked, found by the username even when the account is no longer listed.
+    let read = snapshot(vec![R::new("anna2", "anna")], t0 + 30 * MIN);
     assert_eq!(
         person_account(Some(&read.people), &state, &id("@anna:house.org")),
-        id("@anna:matrix.org")
+        id("@anna:house.org")
+    );
+    assert_eq!(
+        person(&state, &anna).directory_user.as_deref(),
+        Some("anna"),
+        "a new id (the identity provider changed) changes nothing"
     );
 }
 
@@ -340,15 +346,15 @@ fn the_chosen_account_becomes_the_address_and_unchosen_or_invalid_stays() {
     let read = snapshot(
         vec![
             // A: chose her house account.
-            R::new("u-anna", "anna")
+            R::new("anna", "anna")
                 .link("@anna:matrix.org")
                 .chose("@anna:house.org"),
             // B: chose one of his links.
-            R::new("u-ben", "ben")
+            R::new("ben", "ben")
                 .link("@ben:matrix.org")
                 .chose("@ben:matrix.org"),
             // Invalid: an account not linked to her is no address (a link would be).
-            R::new("u-cleo", "cleo")
+            R::new("cleo", "cleo")
                 .link("@cleo:matrix.org")
                 .chose("@cleo:elsewhere.org"),
         ],
@@ -392,12 +398,12 @@ fn an_address_held_by_another_person_does_not_move_and_the_admins_are_told_once(
     let mut state = State::default();
     state.created_at = Some(Utc::now());
     let kitchen = group(&mut state, "Kitchen", None);
-    let anna = add(&mut state, "@anna:matrix.org", Some("u-anna"), &[&kitchen]);
+    let anna = add(&mut state, "@anna:matrix.org", Some("anna"), &[&kitchen]);
     // Someone else in the plan has the account Anna chose (an old record).
-    add(&mut state, "@anna:house.org", Some("u-other"), &[]);
+    add(&mut state, "@anna:house.org", Some("other"), &[]);
     let (ctx, _) = context(State::default());
     let t0 = SystemTime::now();
-    let dir = || vec![R::new("u-anna", "anna").chose("@anna:house.org")];
+    let dir = || vec![R::new("anna", "anna").chose("@anna:house.org")];
     let out = round(&ctx, &mut state, &snapshot(dir(), t0), &rules(), t0);
     assert_eq!(out.notices.len(), 1, "{out:?}");
     assert!(out.notices[0].contains("another person in the plan"));
@@ -417,7 +423,7 @@ fn a_changed_choice_moves_the_address_and_old_chats_stay_theirs() {
     let mut state = State::default();
     state.created_at = Some(Utc::now());
     let kitchen = group(&mut state, "Kitchen", None);
-    let mia = add(&mut state, "@mia:house.org", Some("u-mia"), &[&kitchen]);
+    let mia = add(&mut state, "@mia:house.org", Some("mia"), &[&kitchen]);
     // The private chat the bot opened for her old address.
     state.private_chats.insert(
         "@mia:house.org".into(),
@@ -429,7 +435,7 @@ fn a_changed_choice_moves_the_address_and_old_chats_stay_theirs() {
     let (ctx, _) = context(State::default());
     let t0 = SystemTime::now();
     let read = snapshot(
-        vec![R::new("u-mia", "mia")
+        vec![R::new("mia", "mia")
             .link("@mia:matrix.org")
             .chose("@mia:matrix.org")],
         t0,
@@ -464,16 +470,9 @@ fn a_kitchen_move_leaves_the_old_kitchen_after_two_reads_and_joins_the_new_one()
     let k3 = group(&mut state, "Kitchen 3", Some("kitchen-floor-3"));
     let ids: Vec<PersonId> = ["ana", "bo", "cy", "di"]
         .iter()
-        .map(|n| {
-            add(
-                &mut state,
-                &format!("@{n}:house.org"),
-                Some(&format!("u-{n}")),
-                &[&k1],
-            )
-        })
+        .map(|n| add(&mut state, &format!("@{n}:house.org"), Some(n), &[&k1]))
         .collect();
-    let eve = add(&mut state, "@eve:house.org", Some("u-eve"), &[&k3]);
+    let eve = add(&mut state, "@eve:house.org", Some("eve"), &[&k3]);
     plan(&mut state);
     reviewed(&mut state);
     let bo = ids[1].clone();
@@ -485,11 +484,11 @@ fn a_kitchen_move_leaves_the_old_kitchen_after_two_reads_and_joins_the_new_one()
 
     let dir = || {
         vec![
-            R::new("u-ana", "ana").groups(&["residents", "kitchen-floor-1"]),
-            R::new("u-bo", "bo").groups(&["residents", "kitchen-floor-3"]),
-            R::new("u-cy", "cy").groups(&["residents", "kitchen-floor-1"]),
-            R::new("u-di", "di").groups(&["residents", "kitchen-floor-1"]),
-            R::new("u-eve", "eve").groups(&["residents", "kitchen-floor-3"]),
+            R::new("ana", "ana").groups(&["residents", "kitchen-floor-1"]),
+            R::new("bo", "bo").groups(&["residents", "kitchen-floor-3"]),
+            R::new("cy", "cy").groups(&["residents", "kitchen-floor-1"]),
+            R::new("di", "di").groups(&["residents", "kitchen-floor-1"]),
+            R::new("eve", "eve").groups(&["residents", "kitchen-floor-3"]),
         ]
     };
     let t0 = SystemTime::now();
@@ -527,7 +526,7 @@ fn a_kitchen_move_leaves_the_old_kitchen_after_two_reads_and_joins_the_new_one()
 }
 
 #[test]
-fn a_kitchen_newcomer_is_added_by_directory_id_with_the_right_address() {
+fn a_kitchen_newcomer_is_added_by_username_with_the_right_address() {
     let mut state = State::default();
     state.created_at = Some(Utc::now());
     let k1 = group(&mut state, "Kitchen 1", Some("kitchen-floor-1"));
@@ -537,24 +536,24 @@ fn a_kitchen_newcomer_is_added_by_directory_id_with_the_right_address() {
     let dir = || {
         vec![
             // Not chosen: the house account is the address.
-            R::new("u-nia", "nia")
+            R::new("nia", "nia")
                 .named("Nia N.")
                 .groups(&["residents", "kitchen-floor-1"]),
             // Chosen: that account.
-            R::new("u-ole", "ole")
+            R::new("ole", "ole")
                 .link("@ole:matrix.org")
                 .chose("@ole:matrix.org")
                 .groups(&["residents", "kitchen-floor-1"]),
             // In the kitchen but not a resident (a guest): not added.
-            R::new("u-gus", "gus").groups(&["kitchen-floor-1"]),
+            R::new("gus", "gus").groups(&["kitchen-floor-1"]),
         ]
     };
     round(&ctx, &mut state, &snapshot(dir(), t0), &rules(), t0);
     let nia = state.person_by_matrix_id("@nia:house.org").unwrap();
-    assert_eq!(nia.directory_id.as_deref(), Some("u-nia"));
+    assert_eq!(nia.directory_user.as_deref(), Some("nia"));
     assert_eq!(nia.display_name, "Nia N.");
     let ole = state.person_by_matrix_id("@ole:matrix.org").unwrap();
-    assert_eq!(ole.directory_id.as_deref(), Some("u-ole"));
+    assert_eq!(ole.directory_user.as_deref(), Some("ole"));
     assert!(state.person_by_matrix_id("@gus:house.org").is_none());
     assert_eq!(state.group_by_id(&k1).unwrap().member_ids.len(), 2);
     assert!(state.group_by_id(&free).unwrap().member_ids.is_empty());
@@ -613,9 +612,9 @@ fn leaves_after_two_reads(mia_now: Option<fn() -> R>, reason: &str) {
     let t0 = SystemTime::now();
     // The first read links everyone.
     let mut dir = neighbours();
-    dir.push(R::new("u-mia", "mia"));
+    dir.push(R::new("mia", "mia"));
     round(&ctx, &mut state, &snapshot(dir, t0), &rules(), t0);
-    assert_eq!(person(&state, &mia).directory_id.as_deref(), Some("u-mia"));
+    assert_eq!(person(&state, &mia).directory_user.as_deref(), Some("mia"));
     let before = state.clone();
 
     let read = |at| {
@@ -647,14 +646,14 @@ fn leaves_after_two_reads(mia_now: Option<fn() -> R>, reason: &str) {
 #[test]
 fn moving_out_leaves_every_group_after_two_reads_with_history_kept() {
     leaves_after_two_reads(
-        Some(|| R::new("u-mia", "mia").groups(&["former-residents"])),
+        Some(|| R::new("mia", "mia").groups(&["former-residents"])),
         "moved out",
     );
 }
 
 #[test]
 fn a_deactivated_resident_leaves_the_same_way() {
-    leaves_after_two_reads(Some(|| R::new("u-mia", "mia").deactivated()), "deactivated");
+    leaves_after_two_reads(Some(|| R::new("mia", "mia").deactivated()), "deactivated");
 }
 
 #[test]
@@ -663,7 +662,7 @@ fn a_resident_gone_from_the_directory_leaves_the_same_way() {
 }
 
 #[test]
-fn people_without_a_directory_id_are_never_touched() {
+fn people_without_a_username_are_never_touched() {
     let (mut state, mia, kitchen, _) = mia_and_neighbours();
     let (ctx, _) = context(State::default());
     let t0 = SystemTime::now();
@@ -672,7 +671,7 @@ fn people_without_a_directory_id_are_never_touched() {
         let at = t0 + i * 15 * MIN;
         round(&ctx, &mut state, &snapshot(neighbours(), at), &rules(), at);
     }
-    assert!(person(&state, &mia).directory_id.is_none());
+    assert!(person(&state, &mia).directory_user.is_none());
     assert!(state.is_member(&kitchen, &mia));
 }
 
@@ -684,18 +683,18 @@ fn kitchen_with_eve(rules: &Rules) -> (State, GroupId, PersonId) {
     let mut state = State::default();
     state.created_at = Some(Utc::now());
     let k3 = group(&mut state, "Kitchen 3", Some("kitchen-floor-3"));
-    let eve = add(&mut state, "@eve:house.org", Some("u-eve"), &[&k3]);
+    let eve = add(&mut state, "@eve:house.org", Some("eve"), &[&k3]);
     plan(&mut state);
     state.directory.reviewed = Some(rules.key());
     (state, k3, eve)
 }
 
 fn eve() -> R {
-    R::new("u-eve", "eve").groups(&["residents", "kitchen-floor-3"])
+    R::new("eve", "eve").groups(&["residents", "kitchen-floor-3"])
 }
 
 fn sub() -> R {
-    R::new("u-sub", "sub")
+    R::new("sub", "sub")
         .named("Sam Sub")
         .groups(&["subtenants", "kitchen-floor-3"])
 }
@@ -716,7 +715,7 @@ fn a_subtenant_joins_their_kitchen_and_never_counts_as_moved_out() {
     let sub_id = state
         .persons
         .iter()
-        .find(|p| p.directory_id.as_deref() == Some("u-sub"))
+        .find(|p| p.directory_user.as_deref() == Some("sub"))
         .map(|p| p.id.clone())
         .expect("added by directory id");
     assert_eq!(
@@ -785,14 +784,14 @@ fn a_subtenant_moving_out_leaves_their_kitchen_after_two_reads() {
     let sub_id = state
         .persons
         .iter()
-        .find(|p| p.directory_id.as_deref() == Some("u-sub"))
+        .find(|p| p.directory_user.as_deref() == Some("sub"))
         .map(|p| p.id.clone())
         .unwrap();
     // subtenants → former-residents, still in the kitchen's group in the directory
     let gone = || {
         vec![
             eve(),
-            R::new("u-sub", "sub").groups(&["former-residents", "kitchen-floor-3"]),
+            R::new("sub", "sub").groups(&["former-residents", "kitchen-floor-3"]),
         ]
     };
     let t1 = t0 + 15 * MIN;
@@ -825,11 +824,11 @@ fn residents_moving_out_leave_the_same_way_with_subtenants_followed() {
     let (ctx, _) = context(State::default());
     let t0 = SystemTime::now();
     let mut dir = neighbours();
-    dir.push(R::new("u-mia", "mia"));
+    dir.push(R::new("mia", "mia"));
     round(&ctx, &mut state, &snapshot(dir, t0), &with_subtenants(), t0);
     let read = |at| {
         let mut dir = neighbours();
-        dir.push(R::new("u-mia", "mia").groups(&["former-residents"]));
+        dir.push(R::new("mia", "mia").groups(&["former-residents"]));
         snapshot(dir, at)
     };
     for i in 1..3 {
@@ -857,8 +856,8 @@ fn a_missing_residents_group_or_nobody_living_here_removes_nobody() {
     // eve moved out, ana still lives here: eve would leave…
     let moved = || {
         vec![
-            R::new("u-eve", "eve").groups(&["former-residents", "kitchen-floor-3"]),
-            R::new("u-ana", "ana"),
+            R::new("eve", "eve").groups(&["former-residents", "kitchen-floor-3"]),
+            R::new("ana", "ana"),
         ]
     };
     // …but the subtenants group is missing from the directory (not made yet, a typo)
@@ -883,10 +882,7 @@ fn a_missing_residents_group_or_nobody_living_here_removes_nobody() {
     let (mut state, k3, eve_id) = kitchen_with_eve(&rules);
     for i in 0..3 {
         let at = t0 + i * 15 * MIN;
-        let read = snapshot(
-            vec![R::new("u-eve", "eve").groups(&["kitchen-floor-3"])],
-            at,
-        );
+        let read = snapshot(vec![R::new("eve", "eve").groups(&["kitchen-floor-3"])], at);
         round(&ctx, &mut state, &read, &rules, at);
     }
     assert!(state.is_member(&k3, &eve_id));
@@ -906,7 +902,7 @@ fn switched_on_while_a_residents_group_is_missing_the_first_departures_are_still
     let t0 = SystemTime::now();
     let read = |at, mia_groups: &[&str], with_subtenants: bool| {
         let mut dir = neighbours();
-        dir.push(R::new("u-mia", "mia").groups(mia_groups));
+        dir.push(R::new("mia", "mia").groups(mia_groups));
         let mut read = snapshot(dir, at);
         if !with_subtenants {
             read.groups.remove("subtenants");
@@ -921,7 +917,7 @@ fn switched_on_while_a_residents_group_is_missing_the_first_departures_are_still
         &rules,
         t0,
     );
-    assert_eq!(person(&state, &mia).directory_id.as_deref(), Some("u-mia"));
+    assert_eq!(person(&state, &mia).directory_user.as_deref(), Some("mia"));
     for i in 1..4 {
         let at = t0 + i * 15 * MIN;
         let out = round(
@@ -979,7 +975,7 @@ fn adding_a_residents_group_needs_no_new_review_dropping_one_does() {
     let t0 = SystemTime::now();
     let read = |at, mia_groups: &[&str]| {
         let mut dir = neighbours();
-        dir.push(R::new("u-mia", "mia").groups(mia_groups));
+        dir.push(R::new("mia", "mia").groups(mia_groups));
         snapshot(dir, at)
     };
     round(&ctx, &mut state, &read(t0, &["residents"]), &both, t0);
@@ -1003,11 +999,11 @@ fn adding_a_residents_group_needs_no_new_review_dropping_one_does() {
     // Subtenants dropped again: who would leave for it is held for an admin first.
     let (mut state, _, kitchen, _) = mia_and_neighbours();
     state.directory.reviewed = Some(both.key());
-    let sub_in_plan = add(&mut state, "@sub:house.org", Some("u-sub"), &[&kitchen]);
+    let sub_in_plan = add(&mut state, "@sub:house.org", Some("sub"), &[&kitchen]);
     let dir = |at| {
         let mut dir = neighbours();
-        dir.push(R::new("u-mia", "mia"));
-        dir.push(R::new("u-sub", "sub").groups(&["subtenants"]));
+        dir.push(R::new("mia", "mia"));
+        dir.push(R::new("sub", "sub").groups(&["subtenants"]));
         snapshot(dir, at)
     };
     for i in 0..3 {
@@ -1030,8 +1026,8 @@ fn an_account_two_residents_claim_counts_for_neither() {
     let t0 = SystemTime::now();
     let dir = || {
         vec![
-            R::new("u-a", "a").link("@shared:matrix.org"),
-            R::new("u-b", "b").link("@shared:matrix.org"),
+            R::new("a", "a").link("@shared:matrix.org"),
+            R::new("b", "b").link("@shared:matrix.org"),
         ]
     };
     let read = snapshot(dir(), t0);
@@ -1050,7 +1046,7 @@ fn an_account_two_residents_claim_counts_for_neither() {
         let at = t0 + i * 15 * MIN;
         told.extend(round(&ctx, &mut state, &snapshot(dir(), at), &rules(), at).notices);
     }
-    assert!(person(&state, &shared).directory_id.is_none());
+    assert!(person(&state, &shared).directory_user.is_none());
     assert!(state.is_member(&kitchen, &shared));
     // The admins hear of it once, with who claims it; again once it comes back.
     assert_eq!(told.len(), 1, "{told:?}");
@@ -1060,7 +1056,7 @@ fn an_account_two_residents_claim_counts_for_neither() {
         told[0]
     );
     let at = t0 + 60 * MIN;
-    let gone = vec![R::new("u-a", "a").link("@shared:matrix.org")];
+    let gone = vec![R::new("a", "a").link("@shared:matrix.org")];
     assert!(round(&ctx, &mut state, &snapshot(gone, at), &rules(), at)
         .notices
         .is_empty());
@@ -1078,12 +1074,12 @@ fn two_people_in_use_for_one_resident_are_not_merged_and_told_once() {
     let two = add(&mut state, "@sam:matrix.org", None, &[&kitchen]);
     let (ctx, _) = context(State::default());
     let t0 = SystemTime::now();
-    let dir = || vec![R::new("u-sam", "sam").link("@sam:matrix.org")];
+    let dir = || vec![R::new("sam", "sam").link("@sam:matrix.org")];
     let out = round(&ctx, &mut state, &snapshot(dir(), t0), &rules(), t0);
     assert_eq!(out.notices.len(), 1, "{out:?}");
     assert!(out.notices[0].contains("2 people in the plan"));
-    assert!(person(&state, &one).directory_id.is_none());
-    assert!(person(&state, &two).directory_id.is_none());
+    assert!(person(&state, &one).directory_user.is_none());
+    assert!(person(&state, &two).directory_user.is_none());
     let read = snapshot(dir(), t0);
     for account in ["@sam:house.org", "@sam:matrix.org"] {
         assert_eq!(
@@ -1107,7 +1103,7 @@ async fn an_admins_linked_account_is_no_admin() {
     state.persons.push(Person::new_matrix("@admin:house.org"));
     let (ctx, _) = context(state);
     *ctx.directory.write().unwrap() = Some(Arc::new(snapshot(
-        vec![R::new("u-admin", "admin").link("@admin:matrix.org")],
+        vec![R::new("admin", "admin").link("@admin:matrix.org")],
         SystemTime::now(),
     )));
     // The linked account is the admin's person in the plan …
@@ -1149,7 +1145,7 @@ fn six() -> (State, GroupId, Vec<PersonId>) {
             add(
                 &mut state,
                 &format!("@p{i}:house.org"),
-                Some(&format!("u-{i}")),
+                Some(&format!("p{i}")),
                 &[&kitchen],
             )
         })
@@ -1163,7 +1159,7 @@ fn six() -> (State, GroupId, Vec<PersonId>) {
 fn six_residents(gone: usize) -> Vec<R> {
     (0..6)
         .map(|i| {
-            let r = R::new(&format!("u-{i}"), &format!("p{i}"));
+            let r = R::new(&format!("{i}"), &format!("p{i}"));
             if i < gone {
                 r.groups(&["former-residents"])
             } else {
@@ -1310,7 +1306,7 @@ fn a_kitchen_group_emptied_in_the_directory_is_held() {
             add(
                 &mut state,
                 &format!("@a{i}:house.org"),
-                Some(&format!("u-a{i}")),
+                Some(&format!("a{i}")),
                 &[&k1],
             )
         })
@@ -1320,7 +1316,7 @@ fn a_kitchen_group_emptied_in_the_directory_is_held() {
             add(
                 &mut state,
                 &format!("@b{i}:house.org"),
-                Some(&format!("u-b{i}")),
+                Some(&format!("b{i}")),
                 &[&k3],
             )
         })
@@ -1331,10 +1327,10 @@ fn a_kitchen_group_emptied_in_the_directory_is_held() {
     // Everyone still lives here; kitchen-floor-1 lost all its members, b0 moved to kitchen 1.
     let dir = || {
         let mut d: Vec<R> = (0..6)
-            .map(|i| R::new(&format!("u-a{i}"), &format!("a{i}")))
+            .map(|i| R::new(&format!("a{i}"), &format!("a{i}")))
             .collect();
         d.extend((0..5).map(|i| {
-            let r = R::new(&format!("u-b{i}"), &format!("b{i}"));
+            let r = R::new(&format!("b{i}"), &format!("b{i}"));
             if i == 0 {
                 r
             } else {
@@ -1379,7 +1375,7 @@ fn moving_out_counts_in_each_group_it_leaves() {
             add(
                 &mut state,
                 &format!("@p{i}:house.org"),
-                Some(&format!("u-{i}")),
+                Some(&format!("p{i}")),
                 &groups,
             )
         })
@@ -1392,7 +1388,7 @@ fn moving_out_counts_in_each_group_it_leaves() {
     let dir = || {
         (0..15)
             .map(|i| {
-                let r = R::new(&format!("u-{i}"), &format!("p{i}"));
+                let r = R::new(&format!("{i}"), &format!("p{i}"));
                 if i < 3 {
                     r.groups(&["former-residents"])
                 } else {
@@ -1447,7 +1443,7 @@ fn the_mass_departure_guard_at_its_edges() {
                 add(
                     &mut state,
                     &format!("@p{i}:house.org"),
-                    Some(&format!("u-{i}")),
+                    Some(&format!("p{i}")),
                     &[&kitchen],
                 )
             })
@@ -1459,7 +1455,7 @@ fn the_mass_departure_guard_at_its_edges() {
         let dir = || {
             (0..members)
                 .map(|i| {
-                    let r = R::new(&format!("u-{i}"), &format!("p{i}"));
+                    let r = R::new(&format!("{i}"), &format!("p{i}"));
                     if i < leaving {
                         r.groups(&["former-residents"])
                     } else {
@@ -1467,7 +1463,7 @@ fn the_mass_departure_guard_at_its_edges() {
                     }
                 })
                 // someone lives here whoever moves out (else nobody leaves for it)
-                .chain([R::new("u-other", "other")])
+                .chain([R::new("other", "other")])
                 .collect::<Vec<_>>()
         };
         let t0 = SystemTime::now();
@@ -1506,7 +1502,7 @@ fn the_mass_departure_guard_at_its_edges() {
             add(
                 &mut state,
                 &format!("@p{i}:house.org"),
-                Some(&format!("u-{i}")),
+                Some(&format!("p{i}")),
                 &[&kitchen],
             )
         })
@@ -1517,7 +1513,7 @@ fn the_mass_departure_guard_at_its_edges() {
     let dir = || {
         (0..3)
             .map(|i| {
-                let r = R::new(&format!("u-{i}"), &format!("p{i}"));
+                let r = R::new(&format!("{i}"), &format!("p{i}"));
                 if i == 0 {
                     r.groups(&["former-residents"])
                 } else {
@@ -1546,15 +1542,15 @@ async fn the_first_departures_after_an_upgrade_are_held() {
     let (mut state, mia, kitchen, stairs) = mia_and_neighbours();
     state.directory = Default::default();
     let k1 = group(&mut state, "Kitchen 1", Some("kitchen-floor-1"));
-    let bo = add(&mut state, "@bo:house.org", Some("u-bo"), &[&k1]);
+    let bo = add(&mut state, "@bo:house.org", Some("bo"), &[&k1]);
     let (ctx, _) = context(State::default());
     let dir = |mia_moved: bool| {
         let mut d = neighbours();
-        d.push(R::new("u-bo", "bo"));
+        d.push(R::new("bo", "bo"));
         d.push(if mia_moved {
-            R::new("u-mia", "mia").groups(&["former-residents"])
+            R::new("mia", "mia").groups(&["former-residents"])
         } else {
-            R::new("u-mia", "mia")
+            R::new("mia", "mia")
         });
         d
     };
@@ -1614,7 +1610,7 @@ fn a_stale_read_changes_nothing_and_reads_far_apart_are_not_in_a_row() {
     let t0 = SystemTime::now();
     let mut unlinked = state.clone();
     for p in &mut unlinked.persons {
-        p.directory_id = None;
+        p.directory_user = None;
     }
     // Too old to act on: not even a link.
     let before = unlinked.event_log.len();
@@ -1627,7 +1623,7 @@ fn a_stale_read_changes_nothing_and_reads_far_apart_are_not_in_a_row() {
     );
     assert_eq!(out, Round::default());
     assert_eq!(unlinked.event_log.len(), before);
-    assert!(unlinked.persons.iter().all(|p| p.directory_id.is_none()));
+    assert!(unlinked.persons.iter().all(|p| p.directory_user.is_none()));
     assert_eq!(unlinked.directory, state.directory);
 
     // Missing at t0; then no good read for three hours (failed reads never get here):
@@ -1694,7 +1690,7 @@ fn an_empty_or_missing_residents_group_removes_nobody() {
     let t0 = SystemTime::now();
     let nobody_resident = || {
         (0..6)
-            .map(|i| R::new(&format!("u-{i}"), &format!("p{i}")).groups(&[]))
+            .map(|i| R::new(&format!("{i}"), &format!("p{i}")).groups(&[]))
             .collect::<Vec<_>>()
     };
     for i in 0..3 {
@@ -1730,12 +1726,12 @@ fn a_kitchen_missing_from_the_directory_is_left_alone() {
     let mut state = State::default();
     state.created_at = Some(Utc::now());
     let k4 = group(&mut state, "Kitchen 4", Some("kitchen-floor-4"));
-    let ana = add(&mut state, "@ana:house.org", Some("u-ana"), &[&k4]);
+    let ana = add(&mut state, "@ana:house.org", Some("ana"), &[&k4]);
     let (ctx, _) = context(State::default());
     let t0 = SystemTime::now();
     for i in 0..3 {
         let at = t0 + i * 15 * MIN;
-        let read = snapshot(vec![R::new("u-ana", "ana")], at);
+        let read = snapshot(vec![R::new("ana", "ana")], at);
         round(&ctx, &mut state, &read, &rules(), at);
     }
     assert!(state.is_member(&k4, &ana));
@@ -1781,7 +1777,7 @@ fn an_old_state_file_loads_unchanged() {
         "created_at": null
     }"#;
     let state: State = serde_json::from_str(json).unwrap();
-    assert!(state.persons[0].directory_id.is_none());
+    assert!(state.persons[0].directory_user.is_none());
     assert!(state.cleaning_groups[0].directory_group.is_none());
     assert!(state.directory.is_empty());
     assert_eq!(state.event_log.len(), 1);
@@ -1793,20 +1789,20 @@ fn an_old_state_file_loads_unchanged() {
 }
 
 #[test]
-fn logins_follow_the_directory_id_and_deactivated_people_have_none() {
+fn logins_follow_the_username_and_deactivated_people_have_none() {
     let read = people(vec![
-        R::new("u-ana", "ana").link("@ana:matrix.org"),
-        R::new("u-bo", "bo").deactivated(),
+        R::new("ana", "ana").link("@ana:matrix.org"),
+        R::new("bo", "bo").deactivated(),
     ]);
     let all = logins(&read);
     let mut ana = Person::new_matrix("@ana:matrix.org");
     assert_eq!(all.of(&ana).map(String::as_str), Some("ana"));
     ana.matrix_id = Some("@somewhere:else.org".into());
-    ana.directory_id = Some("u-ana".into());
+    ana.directory_user = Some("ana".into());
     assert_eq!(all.of(&ana).map(String::as_str), Some("ana"));
     let mut bo = Person::new_matrix("@bo:house.org");
     assert_eq!(all.of(&bo), None);
-    bo.directory_id = Some("u-bo".into());
+    bo.directory_user = Some("bo".into());
     assert_eq!(all.of(&bo), None);
 }
 
@@ -1889,4 +1885,86 @@ async fn only_a_directory_that_is_down_is_an_outage() {
         &anyhow::anyhow!("the directory's answer has no groups"),
     );
     assert_eq!(last(), Some(Outcome::Failed));
+}
+
+/// The house directory replaced the identity provider: its ids are new, the usernames and
+/// Matrix IDs stay. A person an older image linked by the old id (`directory_id` in the state)
+/// is matched again by their accounts; while one in a group is not (their link is not in the
+/// directory yet), nobody is added, so they don't come back as a second person.
+#[test]
+fn people_linked_by_the_old_id_are_matched_again_and_hold_joins_until_then() {
+    let mut state = State::default();
+    state.created_at = Some(Utc::now());
+    let k1 = group(&mut state, "Kitchen 1", Some("kitchen-floor-1"));
+    let mia = add(&mut state, "@mia:matrix.org", None, &[&k1]);
+    // as an older image wrote it
+    let mut json = serde_json::to_value(&state).unwrap();
+    json["persons"][0]["directory_id"] = "0b6c-old-uuid".into();
+    let mut state: State = serde_json::from_value(json).unwrap();
+    assert_eq!(
+        person(&state, &mia).legacy_directory_id.as_deref(),
+        Some("0b6c-old-uuid")
+    );
+    assert!(person(&state, &mia).directory_user.is_none());
+    reviewed(&mut state);
+    let (ctx, _) = context(State::default());
+    let kitchen = ["residents", "kitchen-floor-1"];
+    let nia = || R::new("new-nia", "nia").groups(&kitchen);
+    // The directory without Mia's link yet: she is not found, Nia is not added, the admins
+    // hear once.
+    let before = vec![R::new("new-mia", "mia").groups(&kitchen), nia()];
+    let t0 = SystemTime::now();
+    let out = round(&ctx, &mut state, &snapshot(before, t0), &rules(), t0);
+    assert_eq!(state.persons.len(), 1, "nobody added");
+    assert_eq!(out.notices.len(), 1, "{out:?}");
+    assert!(
+        out.notices[0].contains("nobody new joins"),
+        "{}",
+        out.notices[0]
+    );
+    let before = vec![R::new("new-mia", "mia").groups(&kitchen), nia()];
+    let t1 = t0 + 15 * MIN;
+    let out = round(&ctx, &mut state, &snapshot(before, t1), &rules(), t1);
+    assert!(out.notices.is_empty(), "told once: {out:?}");
+    assert_eq!(state.persons.len(), 1);
+    // Her link is in the directory again: she is matched and anchored by her username, keeps
+    // her address, and Nia joins.
+    let after = || {
+        vec![
+            R::new("new-mia", "mia")
+                .link("@mia:matrix.org")
+                .chose("@mia:matrix.org")
+                .groups(&kitchen),
+            nia(),
+        ]
+    };
+    let t2 = t1 + 15 * MIN;
+    round(&ctx, &mut state, &snapshot(after(), t2), &rules(), t2);
+    let p = person(&state, &mia);
+    assert_eq!(p.directory_user.as_deref(), Some("mia"));
+    assert!(p.legacy_directory_id.is_none());
+    assert_eq!(p.matrix_id.as_deref(), Some("@mia:matrix.org"));
+    assert_eq!(state.persons.len(), 2);
+    assert!(state.person_by_matrix_id("@nia:house.org").is_some());
+    assert_eq!(state.group_by_id(&k1).unwrap().member_ids.len(), 2);
+    // The old id is gone from the state file.
+    let saved = serde_json::to_value(&state).unwrap();
+    assert!(saved["persons"][0].get("directory_id").is_none());
+    assert_eq!(saved["persons"][0]["directory_user"], "mia");
+}
+
+/// An older event log's link by the old id still reads, and changes nothing.
+#[test]
+fn an_old_directory_link_event_reads_and_changes_nothing() {
+    let event: DomainEvent = serde_json::from_value(serde_json::json!({
+        "kind": "person_directory_linked",
+        "person_id": "p1",
+        "directory_id": "0b6c-old-uuid"
+    }))
+    .unwrap();
+    let mut state = State::default();
+    let p = add(&mut state, "@mia:matrix.org", None, &[]);
+    state.apply_event(event).unwrap();
+    assert!(person(&state, &p).directory_user.is_none());
+    assert!(state.event_log.is_empty());
 }

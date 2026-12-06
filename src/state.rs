@@ -1170,26 +1170,28 @@ impl State {
                 p.matrix_id = Some(matrix_id.clone());
                 true
             }
-            E::PersonDirectoryLinked {
+            E::PersonDirectoryLinked { .. } => return Ok(()),
+            E::PersonDirectoryUser {
                 person_id,
-                directory_id,
+                username,
             } => {
                 if self
                     .persons
                     .iter()
-                    .any(|p| p.directory_id.as_deref() == Some(directory_id) && &p.id != person_id)
+                    .any(|p| p.directory_user.as_deref() == Some(username) && &p.id != person_id)
                 {
-                    anyhow::bail!("{directory_id} is already another person's");
+                    anyhow::bail!("{username} is already another person's");
                 }
                 let p = self
                     .persons
                     .iter_mut()
                     .find(|p| &p.id == person_id)
                     .ok_or_else(|| anyhow::anyhow!("Person not found: {person_id}"))?;
-                if p.directory_id.as_deref() == Some(directory_id) {
+                if p.directory_user.as_deref() == Some(username) {
                     return Ok(());
                 }
-                p.directory_id = Some(directory_id.clone());
+                p.directory_user = Some(username.clone());
+                p.legacy_directory_id = None;
                 true
             }
             E::GroupDirectorySet {

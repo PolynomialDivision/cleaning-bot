@@ -305,9 +305,9 @@ async fn main() -> Result<()> {
     // The plan follows the directory once the first sync is done (the rooms are known).
     let synced = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if let Some(cfg) = config.directory.clone() {
-        if let Some(directory) = directory::open(&ctx, &cfg) {
+        if let Some(directory) = directory::open(&cfg) {
             // Three missed reads (each gives up after 30 s) before the bot counts as stuck. A
-            // directory that can't be read is Authentik's outage, not the bot's: the task is
+            // directory that can't be read is the directory's outage, not the bot's: the task is
             // "unavailable" in the status file, never unhealthy, and nothing follows it.
             let within = (cfg.reader.refresh() + Duration::from_secs(60)) * 3;
             let synced = Arc::clone(&synced);

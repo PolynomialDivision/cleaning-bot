@@ -262,7 +262,8 @@ pub(crate) fn reminder_text(
                 display_name: person.name.clone(),
                 active: true,
                 matrix_id: person.mxid.clone(),
-                directory_id: None,
+                directory_user: None,
+                legacy_directory_id: None,
             });
             done.push(format!("{link} ({})", what(a)));
         } else {

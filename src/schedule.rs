@@ -99,7 +99,8 @@ impl AssignmentInstance {
                         display_name: p.name.clone(),
                         active: true,
                         matrix_id: p.mxid.clone(),
-                        directory_id: None,
+                        directory_user: None,
+                        legacy_directory_id: None,
                     })
                 }
             })
