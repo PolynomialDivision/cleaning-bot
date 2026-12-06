@@ -2174,8 +2174,13 @@ async fn the_weekly_plan_is_posted_once_with_its_buttons_and_pinned() {
     let (year, week) = state::current_iso_week();
     let plan = b.state().await.weekly_plan_canonical[&format!("{year}-W{week:02}")].clone();
     assert_eq!(plan, format!("$tx-weekly-{year}-{week}"));
+    // only the plan's own buttons: on the final reminder's weekday that reminder is due too
+    let plan_buttons: Vec<String> = buttons_of(&sent)
+        .into_iter()
+        .filter(|b| b.starts_with(&plan))
+        .collect();
     assert_eq!(
-        buttons_of(&sent),
+        plan_buttons,
         ["✅", "🆘", "🔄", "🙋"].map(|key| format!("{plan} {key}"))
     );
     assert_eq!(
@@ -2360,8 +2365,13 @@ async fn a_plan_due_while_the_homeserver_is_away_is_posted_once_it_is_back() {
     assert_eq!(count(&lines, "house say 🧹"), 1, "{lines:?}");
     let plan = b.state().await.weekly_plan_canonical[&week_key].clone();
     assert_eq!(plan, format!("$ev-weekly-{year}-{week}"));
+    // only the plan's own buttons: on the final reminder's weekday that reminder is due too
+    let plan_buttons: Vec<String> = buttons_of(&sent)
+        .into_iter()
+        .filter(|b| b.starts_with(&plan))
+        .collect();
     assert_eq!(
-        buttons_of(&sent),
+        plan_buttons,
         ["✅", "🆘", "🔄", "🙋"].map(|key| format!("{plan} {key}"))
     );
 }
