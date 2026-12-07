@@ -113,12 +113,16 @@ const BODIES: &[&str] = &[
     "Who cleans?",
 ];
 
-/// A digit, weekday or month: what changes from one day to the next.
+/// A number, weekday or month: what changes from one day to the next. A number is one `#`
+/// however long, and a week's range reads the same whether it crosses a month or not.
 fn steady(line: &str) -> String {
     let mut line: String = line
         .chars()
         .map(|c| if c.is_ascii_digit() { '#' } else { c })
         .collect();
+    while line.contains("##") {
+        line = line.replace("##", "#");
+    }
     for word in [
         "Monday",
         "Tuesday",
@@ -160,7 +164,7 @@ fn steady(line: &str) -> String {
     ] {
         line = line.replace(word, "~");
     }
-    line
+    line.replace("# ~ – # ~", "# – # ~")
 }
 
 /// What the bot did for one message: what it sent (`<room> <type> <first line>`, as a reply or
@@ -282,14 +286,14 @@ const EXPECTED: &[&str] = &[
     r##"resident alice-chat "!help bogus extra" => alice-chat m.room.encrypted · done [0]"##,
     r##"admin house "!help bogus extra" => house say 🧹 Cleaning bot (reply) · done [0]"##,
     r##"admin admin-dm "!help bogus extra" => admin-dm say 🧹 Cleaning bot · done [0]"##,
-    r##"resident house "!status" => house say 🧹 Week ## · ## ~ – # ~ · #/# done (reply) · done [0]"##,
+    r##"resident house "!status" => house say 🧹 Week # · # – # ~ · #/# done (reply) · done [0]"##,
     r##"resident alice-chat "!status" => alice-chat m.room.encrypted · done [0]"##,
-    r##"admin house "!status" => house say 🧹 Week ## · ## ~ – # ~ · #/# done (reply) · done [0]"##,
-    r##"admin admin-dm "!status" => admin-dm say 🧹 Week ## · ## ~ – # ~ · #/# done · done [0]"##,
-    r##"resident house "!status extra words" => house say 🧹 Week ## · ## ~ – # ~ · #/# done (reply) · done [0]"##,
+    r##"admin house "!status" => house say 🧹 Week # · # – # ~ · #/# done (reply) · done [0]"##,
+    r##"admin admin-dm "!status" => admin-dm say 🧹 Week # · # – # ~ · #/# done · done [0]"##,
+    r##"resident house "!status extra words" => house say 🧹 Week # · # – # ~ · #/# done (reply) · done [0]"##,
     r##"resident alice-chat "!status extra words" => alice-chat m.room.encrypted · done [0]"##,
-    r##"admin house "!status extra words" => house say 🧹 Week ## · ## ~ – # ~ · #/# done (reply) · done [0]"##,
-    r##"admin admin-dm "!status extra words" => admin-dm say 🧹 Week ## · ## ~ – # ~ · #/# done · done [0]"##,
+    r##"admin house "!status extra words" => house say 🧹 Week # · # – # ~ · #/# done (reply) · done [0]"##,
+    r##"admin admin-dm "!status extra words" => admin-dm say 🧹 Week # · # – # ~ · #/# done · done [0]"##,
     r##"resident house "!next" => house say 📅 Your next turns · alice (reply) | house react #️⃣ | house react #️⃣ | house react #️⃣ | house react #️⃣ | house react #️⃣ | house react 🔄 | house react 🆘 · done [0]"##,
     r##"resident alice-chat "!next" => alice-chat m.room.encrypted | alice-chat react #️⃣ | alice-chat react #️⃣ | alice-chat react #️⃣ | alice-chat react #️⃣ | alice-chat react #️⃣ | alice-chat react 🔄 | alice-chat react 🆘 · done [0]"##,
     r##"admin house "!next" => house say 🤷 You're not on the cleaning plan yet. (reply) · done [0]"##,
@@ -334,10 +338,10 @@ const EXPECTED: &[&str] = &[
     r##"resident alice-chat "!stats" => alice-chat m.room.encrypted · done [0]"##,
     r##"admin house "!stats" => house say 🏆 Cleaning Leaderboard (reply) · done [0]"##,
     r##"admin admin-dm "!stats" => admin-dm say 🏆 Cleaning Leaderboard · done [0]"##,
-    r##"resident house "!stats fairness" => house say ⚖️ Floor · # turns · since W## (reply) · done [0]"##,
+    r##"resident house "!stats fairness" => house say ⚖️ Floor · # turns · since W# (reply) · done [0]"##,
     r##"resident alice-chat "!stats fairness" => alice-chat m.room.encrypted · done [0]"##,
-    r##"admin house "!stats fairness" => house say ⚖️ Floor · # turns · since W## (reply) · done [0]"##,
-    r##"admin admin-dm "!stats fairness" => admin-dm say ⚖️ Floor · # turns · since W## · done [0]"##,
+    r##"admin house "!stats fairness" => house say ⚖️ Floor · # turns · since W# (reply) · done [0]"##,
+    r##"admin admin-dm "!stats fairness" => admin-dm say ⚖️ Floor · # turns · since W# · done [0]"##,
     r##"resident house "!cleaning" => house say !cleaning person <name> shows someone's turns (same as !next <name>). !groups lists groups; !help lists everything. (reply) · done [0]"##,
     r##"resident alice-chat "!cleaning" => alice-chat m.room.encrypted · done [0]"##,
     r##"admin house "!cleaning" => house say !cleaning person <name> shows someone's turns (same as !next <name>). !groups lists groups; !help lists everything. (reply) · done [0]"##,
@@ -378,18 +382,18 @@ const EXPECTED: &[&str] = &[
     r##"resident alice-chat "!swap accept" => alice-chat m.room.encrypted · done [0]"##,
     r##"admin house "!swap accept" => house say 💡 Usage: !swap accept <id> (reply) · done [0]"##,
     r##"admin admin-dm "!swap accept" => admin-dm say 💡 Usage: !swap accept <id> · done [0]"##,
-    r##"resident house "!swap reject 7" => house say ❌ Swap ## not found. (reply) · done [0]"##,
+    r##"resident house "!swap reject 7" => house say ❌ Swap # not found. (reply) · done [0]"##,
     r##"resident alice-chat "!swap reject 7" => alice-chat m.room.encrypted · done [0]"##,
-    r##"admin house "!swap reject 7" => house say ❌ Swap ## not found. (reply) · done [0]"##,
-    r##"admin admin-dm "!swap reject 7" => admin-dm say ❌ Swap ## not found. · done [0]"##,
+    r##"admin house "!swap reject 7" => house say ❌ Swap # not found. (reply) · done [0]"##,
+    r##"admin admin-dm "!swap reject 7" => admin-dm say ❌ Swap # not found. · done [0]"##,
     r##"resident house "!acceptswap" => house say 💡 Usage: !swap accept <id> (reply) · done [0]"##,
     r##"resident alice-chat "!acceptswap" => alice-chat m.room.encrypted · done [0]"##,
     r##"admin house "!acceptswap" => house say 💡 Usage: !swap accept <id> (reply) · done [0]"##,
     r##"admin admin-dm "!acceptswap" => admin-dm say 💡 Usage: !swap accept <id> · done [0]"##,
-    r##"resident house "!rejectswap 7" => house say ❌ Swap ## not found. (reply) · done [0]"##,
+    r##"resident house "!rejectswap 7" => house say ❌ Swap # not found. (reply) · done [0]"##,
     r##"resident alice-chat "!rejectswap 7" => alice-chat m.room.encrypted · done [0]"##,
-    r##"admin house "!rejectswap 7" => house say ❌ Swap ## not found. (reply) · done [0]"##,
-    r##"admin admin-dm "!rejectswap 7" => admin-dm say ❌ Swap ## not found. · done [0]"##,
+    r##"admin house "!rejectswap 7" => house say ❌ Swap # not found. (reply) · done [0]"##,
+    r##"admin admin-dm "!rejectswap 7" => admin-dm say ❌ Swap # not found. · done [0]"##,
     r##"resident house "!join" => house say 💡 Usage: !join <group> (reply) · done [0]"##,
     r##"resident alice-chat "!join" => alice-chat m.room.encrypted · done [0]"##,
     r##"admin house "!join" => house say 💡 Usage: !join <group> (reply) · done [0]"##,
@@ -428,8 +432,8 @@ const EXPECTED: &[&str] = &[
     r##"admin admin-dm "!undo nope" => admin-dm say ❌ Group «nope» not found. · done [0]"##,
     r##"resident house "!plan assign" => house say ❌ This command requires admin privileges. (reply) · done [0]"##,
     r##"resident alice-chat "!plan assign" => alice-chat m.room.encrypted · done [0]"##,
-    r##"admin house "!plan assign" => house say 💡 Usage: !plan assign <group> [<slot>] <person> [week <#-##>] [on <day>] (reply) · done [0]"##,
-    r##"admin admin-dm "!plan assign" => admin-dm say 💡 Usage: !plan assign <group> [<slot>] <person> [week <#-##>] [on <day>] · done [0]"##,
+    r##"admin house "!plan assign" => house say 💡 Usage: !plan assign <group> [<slot>] <person> [week <#-#>] [on <day>] (reply) · done [0]"##,
+    r##"admin admin-dm "!plan assign" => admin-dm say 💡 Usage: !plan assign <group> [<slot>] <person> [week <#-#>] [on <day>] · done [0]"##,
     r##"resident house "!plan unassign nope" => house say ❌ This command requires admin privileges. (reply) · done [0]"##,
     r##"resident alice-chat "!plan unassign nope" => alice-chat m.room.encrypted · done [0]"##,
     r##"admin house "!plan unassign nope" => house say ❌ Group «nope» not found. (reply) · done [0]"##,
@@ -582,14 +586,14 @@ const EXPECTED: &[&str] = &[
     r##"resident alice-chat "!help\n" => alice-chat m.room.encrypted · done [0]"##,
     r##"admin house "!help\n" => house say 🧹 Cleaning bot (reply) · done [0]"##,
     r##"admin admin-dm "!help\n" => admin-dm say 🧹 Cleaning bot · done [0]"##,
-    r##"resident house "Hello!\n!status\n  !groups" => house say 🧹 Week ## · ## ~ – # ~ · #/# done (reply) · done [0,1]"##,
+    r##"resident house "Hello!\n!status\n  !groups" => house say 🧹 Week # · # – # ~ · #/# done (reply) · done [0,1]"##,
     r##"resident alice-chat "Hello!\n!status\n  !groups" => alice-chat m.room.encrypted · done [0,1]"##,
-    r##"admin house "Hello!\n!status\n  !groups" => house say 🧹 Week ## · ## ~ – # ~ · #/# done (reply) · done [0,1]"##,
+    r##"admin house "Hello!\n!status\n  !groups" => house say 🧹 Week # · # – # ~ · #/# done (reply) · done [0,1]"##,
     r##"admin admin-dm "Hello!\n!status\n  !groups" =>  · done []"##,
-    r##"resident house "!status\n!nope\n!help more" => house say 🧹 Week ## · ## ~ – # ~ · #/# done (reply) · done [0,1,2]"##,
+    r##"resident house "!status\n!nope\n!help more" => house say 🧹 Week # · # – # ~ · #/# done (reply) · done [0,1,2]"##,
     r##"resident alice-chat "!status\n!nope\n!help more" => alice-chat m.room.encrypted · done [0,1,2]"##,
-    r##"admin house "!status\n!nope\n!help more" => house say 🧹 Week ## · ## ~ – # ~ · #/# done (reply) · done [0,1,2]"##,
-    r##"admin admin-dm "!status\n!nope\n!help more" => admin-dm say 🧹 Week ## · ## ~ – # ~ · #/# done · done [0,1,2]"##,
+    r##"admin house "!status\n!nope\n!help more" => house say 🧹 Week # · # – # ~ · #/# done (reply) · done [0,1,2]"##,
+    r##"admin admin-dm "!status\n!nope\n!help more" => admin-dm say 🧹 Week # · # – # ~ · #/# done · done [0,1,2]"##,
     r##"resident house "!\"help\"" => house say 🧹 Cleaning bot (reply) · done [0]"##,
     r##"resident alice-chat "!\"help\"" => alice-chat m.room.encrypted · done [0]"##,
     r##"admin house "!\"help\"" => house say 🧹 Cleaning bot (reply) · done [0]"##,
@@ -606,8 +610,8 @@ const EXPECTED: &[&str] = &[
     r##"resident alice-chat "Who cleans?" =>  · done []"##,
     r##"admin house "Who cleans?" =>  · done []"##,
     r##"admin admin-dm "Who cleans?" =>  · done []"##,
-    r##"resident house reply => house say 🧹 Week ## · ## ~ – # ~ · #/# done (reply) · done [0]"##,
+    r##"resident house reply => house say 🧹 Week # · # – # ~ · #/# done (reply) · done [0]"##,
     r##"resident alice-chat reply => alice-chat m.room.encrypted · done [0]"##,
-    r##"admin house reply => house say 🧹 Week ## · ## ~ – # ~ · #/# done (reply) · done [0]"##,
+    r##"admin house reply => house say 🧹 Week # · # – # ~ · #/# done (reply) · done [0]"##,
     r##"admin admin-dm reply =>  · done []"##,
 ];
