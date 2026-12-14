@@ -16,46 +16,28 @@ import itertools
 SCALE = 6  # pixels/mm in the rectified image; a 0.35mm pen is ~2 pixels wide
 homography = legacy.homography
 
-#: Characters TeX must not see raw. The sheet is compiled by Tectonic
-#: (XeTeX) in production and pdflatex in tests; with T1-encoded fonts, XeTeX
-#: prints a raw "·" as "ů" and drops a raw "–". So the source stays ASCII:
-#: the same table as `tex_esc` in src/pdf.rs. Other characters beyond
-#: Latin-1 have no glyph in these fonts and are left out.
+#: Characters TeX must not see raw. Everything else goes into the PDF as
+#: it is: the sheet is compiled by XeTeX (Tectonic in production, xelatex
+#: in tests) with FreeSans, a Unicode font with Helvetica's look and widths
+#: that covers Latin, Greek, Cyrillic and more. The same rules as `tex_esc`
+#: in src/pdf.rs.
 TEX = {'\\': r'\textbackslash{}', '&': r'\&', '%': r'\%', '$': r'\$', '#': r'\#',
        '_': r'\_', '{': r'\{', '}': r'\}', '~': r'\textasciitilde{}',
-       '^': r'\textasciicircum{}', '\u2013': '--', '\u2014': '---',
-       '\u00d7': r'$\times$', '\u00f7': r'$\div$', '\u00df': r'{\ss}', '\u00ff': r'\"y',
-       '\u00a0': '~', '\u00a1': r'\textexclamdown{}', '\u00a3': r'\pounds{}',
-       '\u00a7': r'\S{}', '\u00a9': r'\textcopyright{}', '\u00ab': r'\guillemotleft{}',
-       '\u00bb': r'\guillemotright{}', '\u00b0': r'\textdegree{}',
-       '\u00b7': r'\textperiodcentered{}', '\u00bf': r'\textquestiondown{}',
-       '\u20ac': r'\texteuro{}', '\u2026': r'\dots{}', '\u2018': '`', '\u2019': "'",
-       '\u201a': r'\quotesinglbase{}', '\u201c': '``', '\u201d': "''",
-       '\u201e': r'\quotedblbase{}'}
-#: Latin-1 letters, written as TeX accents so the source stays ASCII.
-ACCENTS = {'\u0300': '`', '\u0301': "'", '\u0302': '^', '\u0303': '~', '\u0308': '"',
-           '\u030a': 'r', '\u0327': 'c'}
-SPECIAL_LETTERS = {'\u00c6': r'\AE{}', '\u00e6': r'\ae{}', '\u00d8': r'\O{}', '\u00f8': r'\o{}',
-                   '\u00d0': r'\DH{}', '\u00f0': r'\dh{}', '\u00de': r'\TH{}', '\u00fe': r'\th{}'}
+       '^': r'\textasciicircum{}'}
+
+
+def printable(c):
+    """False for what must not reach the PDF: control characters (TeX
+    refuses them), right-to-left scripts (they would print reversed) and
+    emoji (the font has none)."""
+    n = ord(c)
+    return not (n < 0x20 or 0x7f <= n < 0xa0 or 0x590 <= n < 0x900
+                or 0xfb1d <= n < 0xfe00 or 0xfe70 <= n < 0xff00 or n >= 0x1f000)
 
 
 def tex_escape(s):
-    import unicodedata
-    out = []
-    for c in s:
-        if c in TEX:
-            out.append(TEX[c])
-        elif c in SPECIAL_LETTERS:
-            out.append(SPECIAL_LETTERS[c])
-        elif ord(c) < 128:
-            out.append(c)
-        elif ord(c) < 256:
-            base, *marks = unicodedata.normalize('NFD', c)
-            if len(marks) == 1 and marks[0] in ACCENTS and ord(base) < 128:
-                accent = ACCENTS[marks[0]]
-                out.append(f'\\{accent}{{{base}}}' if accent.isalpha() else f'{{\\{accent}{base}}}')
-        # Anything else (emoji, other scripts) has no glyph here: left out.
-    return ' '.join(''.join(out).split()) if s.strip() else ''
+    out = [' ' if c.isspace() else TEX.get(c, c) for c in s if c.isspace() or printable(c)]
+    return ' '.join(''.join(out).split())
 
 
 #: Room kinds drawn as a symbol in the header.
@@ -807,8 +789,9 @@ def render(doc, engine='tectonic'):
     if doc.get('layout_version', 1) == 1:
         return legacy.render(doc, engine)
     tex = [r'\documentclass[a4paper]{article}', r'\usepackage[margin=0mm]{geometry}',
-           r'\usepackage{graphicx,tikz,fontawesome5}', r'\usepackage[T1]{fontenc}',
-           r'\usepackage[utf8]{inputenc}', r'\usepackage{lmodern,helvet}',
+           r'\usepackage{graphicx,tikz,fontawesome5}', r'\usepackage{fontspec}',
+           # The same font as src/pdf.rs (a test there checks).
+           r'\setsansfont{FreeSans}[Extension=.otf, UprightFont=*, BoldFont=*Bold, ItalicFont=*Oblique, BoldItalicFont=*BoldOblique]',
            r'\renewcommand{\familydefault}{\sfdefault}', r'\pagestyle{empty}',
            # Printer-friendly: everything solid black (DeviceGray 0), no
            # colour and no grey. A cheap or low-toner printer renders a grey
@@ -932,7 +915,7 @@ def render(doc, engine='tectonic'):
         tex.append(r'\end{tikzpicture}')
     tex.append(r'\end{document}')
     Path('sheet.tex').write_text('\n'.join(tex))
-    args = ['tectonic', 'sheet.tex'] if engine == 'tectonic' else ['pdflatex', '-interaction=nonstopmode', '-halt-on-error', 'sheet.tex']
+    args = ['tectonic', 'sheet.tex'] if engine == 'tectonic' else ['xelatex', '-interaction=nonstopmode', '-halt-on-error', 'sheet.tex']
     for _ in range(2 if engine != 'tectonic' else 1):
         proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
         if proc.returncode:

@@ -115,7 +115,7 @@ still use the existing compact renderer over that snapshot.
 The sheet is a table in the style of the history PDF: week badges (one per
 week, centred across its rows), strong rules between weeks and dashed ones
 between a week's rows, columns *Week · When (· task) · Who · Mon … Sun*, and
-Helvetica. It is printer-friendly: everything is solid black on white
+FreeSans, a Unicode font with Helvetica's look. It is printer-friendly: everything is solid black on white
 (DeviceGray 0, no colour, no grey, no shading; a test checks the PDF), so a
 cheap or low-toner printer prints it crisply instead of as a pale dot screen.
 Lines and text are told apart by weight and size. Each page belongs to one group and holds up
@@ -136,10 +136,12 @@ after hyphens, get smaller when long, and a word too wide for the column is
 scaled down: nothing crosses a column line. Row dates leave out the year; the
 header shows it.
 
-The TeX source is pure ASCII (special characters as LaTeX commands, the same
-table as the history PDF): production compiles with Tectonic (XeTeX), where a
-raw `·` printed as `ů` and a raw `–` vanished, and an embedded QR image came
-out as bare outlines. A test checks both.
+Names and labels go into the TeX source as they are, only TeX's special
+characters are escaped (the same rules as the history PDF). XeTeX (Tectonic in
+production, xelatex in tests) sets them in FreeSans, so Cyrillic, Greek and
+Polish names print. Left out: control characters, right-to-left scripts (they
+would print reversed) and emoji. An embedded QR image came out as bare
+outlines in Tectonic: the QR is drawn as vector squares. A test checks both.
 
 Layout version 2, in A4 millimetres from the top left (`src/paper.rs` and
 `scripts/paper.py` agree; tests check it):
@@ -270,8 +272,8 @@ cannot authorize anything. Membership is checked again at confirmation.
 No new Rust crates. Runtime packages added to the Dockerfile:
 `python3`, `python3-pil`, `python3-numpy`, `libzbar0`, `qrencode`.
 The worker is embedded in the Rust binary. Tectonic remains the production PDF
-engine. The LaTeX warmup draws the plan's icons too (a test compares them), so
-Tectonic has their fonts cached.
+engine. The LaTeX warmup uses the same font in all four cuts and draws the
+plan's icons too (a test compares them), so Tectonic has their fonts cached.
 The ZBar location API supplies the QR polygons:
 https://zbar.sourceforge.net/api/zbar_8h.html
 
@@ -286,7 +288,8 @@ OPENBLAS_NUM_THREADS=1 python3 -m unittest discover -s scripts -p 'test_paper.py
 cargo clippy --offline --all-targets -- -D warnings
 ```
 
-Python integration tests need `pdflatex`, `pdftoppm`, plus the runtime packages.
+Python integration tests need `xelatex` with TeX Live's FreeSans
+(`gnu-freefont`), `pdftoppm`, `pdftotext`, plus the runtime packages.
 `PAPER_ENGINE=tectonic` renders with Tectonic instead, as production does
 (its package cache must be warm: compile `docker/tex-warmup.tex` once).
 They render real PDFs, rasterize them, draw marks with separate pen strokes
@@ -351,10 +354,11 @@ manifests, `paper-phone-simulation.jpg`.
   page is present when that page's codes are unreadable. Only the fully recognized
   page can supply proposed changes.
 - Names longer than 60 characters are cut after a whole word on paper; the
-  full identity remains in the manifest. Characters without a glyph in the
-  PDF fonts (emoji, non-Latin scripts) are left out on paper. Existing LaTeX font coverage still limits unusual Unicode names.
-- Rendering was tested with both pdflatex and Tectonic (the full suite passes
-  with either). The container build itself, Matrix homeserver and phone-camera
+  full identity remains in the manifest. Characters FreeSans has no glyph
+  for (emoji, Chinese, Arabic, Thai, …) and right-to-left scripts are left out
+  on paper.
+- Tests render with xelatex, or with Tectonic as production does
+  (`PAPER_ENGINE=tectonic`). The container build itself, Matrix homeserver and phone-camera
   integration were not exercised. No claim of real-camera calibration is made.
 - Digital history reports and older PDFs have no document markers and are not
   scannable. Generate a new current/upcoming form to use photo synchronization.

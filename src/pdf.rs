@@ -23,10 +23,9 @@ const PREAMBLE: &str = r#"\documentclass[a4paper]{article}
 \usepackage{tikz}
 \usepackage{graphicx}
 \usepackage{fontawesome5}
-\usepackage[T1]{fontenc}
-\usepackage[utf8]{inputenc}
-\usepackage{lmodern}
-\usepackage{helvet}
+% A Unicode font with Helvetica's look: names in Cyrillic, Greek or Polish print.
+\usepackage{fontspec}
+\setsansfont{FreeSans}[Extension=.otf, UprightFont=*, BoldFont=*Bold, ItalicFont=*Oblique, BoldItalicFont=*BoldOblique]
 \renewcommand{\familydefault}{\sfdefault}
 \usepackage{microtype}
 \usepackage{amssymb}
@@ -397,7 +396,9 @@ fn font_size_for_rows(n: usize) -> (&'static str, &'static str) {
     }
 }
 
-/// Escape a string for safe use in LaTeX body text.
+/// Escape a string for safe use in LaTeX body text. Everything else goes
+/// into the PDF as it is: tectonic (XeTeX) sets it in FreeSans, a Unicode
+/// font. The same rules as `tex_escape` in scripts/paper.py.
 fn tex_esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for c in s.chars() {
@@ -412,39 +413,22 @@ fn tex_esc(s: &str) -> String {
             '~' => out.push_str(r"\textasciitilde{}"),
             '^' => out.push_str(r"\textasciicircum{}"),
             '\\' => out.push_str(r"\textbackslash{}"),
-            // Unicode dashes: map to LaTeX ligatures (pdfLaTeX drops raw U+2013/U+2014).
-            '\u{2013}' => out.push_str("--"),  // en dash
-            '\u{2014}' => out.push_str("---"), // em dash
-            // The T1 font encoding agrees with Latin-1 on accented letters,
-            // but not on these: as raw characters, XeTeX (tectonic) prints
-            // the T1 glyph in that slot: "2×" came out as "2Œ", "ß" as "SS".
-            // Anything else outside Latin-1 has no glyph in these fonts.
-            '×' => out.push_str(r"$\times$"),
-            '÷' => out.push_str(r"$\div$"),
-            'ß' => out.push_str(r"{\ss}"),
-            'ÿ' => out.push_str("\\\"y"),
-            '\u{a0}' => out.push('~'),
-            '¡' => out.push_str(r"\textexclamdown{}"),
-            '£' => out.push_str(r"\pounds{}"),
-            '§' => out.push_str(r"\S{}"),
-            '©' => out.push_str(r"\textcopyright{}"),
-            '«' => out.push_str(r"\guillemotleft{}"),
-            '»' => out.push_str(r"\guillemotright{}"),
-            '°' => out.push_str(r"\textdegree{}"),
-            '·' => out.push_str(r"\textperiodcentered{}"),
-            '¿' => out.push_str(r"\textquestiondown{}"),
-            '€' => out.push_str(r"\texteuro{}"),
-            '…' => out.push_str(r"\dots{}"),
-            '‘' => out.push('`'),
-            '’' => out.push('\''),
-            '‚' => out.push_str(r"\quotesinglbase{}"),
-            '“' => out.push_str("``"),
-            '”' => out.push_str("''"),
-            '„' => out.push_str(r"\quotedblbase{}"),
-            c => out.push(c),
+            c if c.is_whitespace() => out.push(' '),
+            c if printable(c) => out.push(c),
+            _ => {}
         }
     }
     out
+}
+
+/// False for what must not reach the PDF: control characters (TeX refuses
+/// them), right-to-left scripts (they would print reversed) and emoji (the
+/// font has none).
+fn printable(c: char) -> bool {
+    !matches!(
+        u32::from(c),
+        0..=0x1f | 0x7f..=0x9f | 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x1f000..
+    )
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -473,15 +457,17 @@ mod tests {
     }
 
     #[test]
-    fn characters_the_t1_fonts_put_elsewhere_are_spelled_out() {
-        assert_eq!(tex_esc("2× per week"), r"2$\times$ per week");
-        assert_eq!(tex_esc("Straße"), r"Stra{\ss}e");
-        assert_eq!(
-            tex_esc("„Küche“ · 5 €"),
-            r"\quotedblbase{}Küche`` \textperiodcentered{} 5 \texteuro{}"
-        );
-        // Accented letters sit where Latin-1 has them, so they stay.
-        assert_eq!(tex_esc("Zoë Ångström"), "Zoë Ångström");
+    fn names_in_any_script_go_in_as_they_are() {
+        for name in [
+            "Елизавета М",
+            "Ελένη",
+            "Łukasz Żółć",
+            "Straße 2× „Küche“ · 5 €",
+        ] {
+            assert_eq!(tex_esc(name), name);
+        }
+        // Control characters, right-to-left scripts and emoji are left out.
+        assert_eq!(tex_esc("Kim 🌸\u{7} שרה Bo\nAnn"), "Kim   Bo Ann");
     }
 
     #[test]
@@ -545,8 +531,10 @@ mod tests {
         assert_eq!(tex_esc("$price"), r"\$price");
         assert_eq!(tex_esc("a_b"), r"a\_b");
         assert_eq!(tex_esc("a#b"), r"a\#b");
-        assert_eq!(tex_esc("25 \u{2013} 31 May"), "25 -- 31 May");
-        assert_eq!(tex_esc("Mon\u{2014}Fri"), "Mon---Fri");
+        assert_eq!(
+            tex_esc("a~b^c\\d"),
+            r"a\textasciitilde{}b\textasciicircum{}c\textbackslash{}d"
+        );
     }
 
     #[test]
@@ -615,6 +603,12 @@ mod tests {
             );
         }
         assert!(warmup.contains("graphicx"), "warm-up lacks graphicx");
+        // Both PDFs use the one font the image has cached.
+        let font = PREAMBLE
+            .lines()
+            .find(|l| l.starts_with(r"\setsansfont"))
+            .unwrap();
+        assert!(paper.contains(font), "scripts/paper.py sets another font");
         for used in [r"\weekno{", r"\tickbox", r"\multirow", r"\cdashline"] {
             assert!(warmup.contains(used), "warm-up lacks {used}");
         }

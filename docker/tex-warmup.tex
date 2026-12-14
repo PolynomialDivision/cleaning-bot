@@ -8,10 +8,9 @@
 \usepackage{tikz}
 \usepackage{graphicx}
 \usepackage{fontawesome5}
-\usepackage[T1]{fontenc}
-\usepackage[utf8]{inputenc}
-\usepackage{lmodern}
-\usepackage{helvet}
+% A Unicode font with Helvetica's look: names in Cyrillic, Greek or Polish print.
+\usepackage{fontspec}
+\setsansfont{FreeSans}[Extension=.otf, UprightFont=*, BoldFont=*Bold, ItalicFont=*Oblique, BoldItalicFont=*BoldOblique]
 \renewcommand{\familydefault}{\sfdefault}
 \usepackage{microtype}
 \usepackage{amssymb}
@@ -61,19 +60,19 @@
 \noalign{\global\arrayrulewidth=0.5pt}
 \endfoot
 \endlastfoot
- & \multirow{-1}{=}{Mon--Wed} & A & Zoë {\scriptsize\color{muted} $\cdot$ done by Ann \textperiodcentered{} imported} & {\color{accent}\faCheck}\enspace{\small 1 Jan} \\*
+ & \multirow{-1}{=}{Mon--Wed} & A & Zoë {\scriptsize\color{muted} $\cdot$ done by Ann · imported} & {\color{accent}\faCheck}\enspace{\small 1 Jan} \\*
 \cdashline{3-5}[0.8pt/1.6pt]
 \noalign{\penalty10000}
  & & B & Bob & \tickbox \\*
 \cdashline{2-5}[3pt/2pt]
 \noalign{\penalty10000}
-\multirow{-3}{*}{\weekno{1}} & Thu--Sun & C & Stra{\ss}e \guillemotleft{}\texteuro{}\guillemotright{} & {\small\color{muted}\itshape -- skipped} \\
+\multirow{-3}{*}{\weekno{1}} & Thu--Sun & C & Straße «€» Елизавета Ελένη Łukasz & {\small\color{muted}\itshape -- skipped} \\
 \noalign{\global\arrayrulewidth=1.2pt}\hline
 \noalign{\global\arrayrulewidth=0.5pt}
 \multicolumn{5}{!{\color{black}\vrule width 1.2pt}l!{\color{black}\vrule width 1.2pt}}{\bfseries\color{accent} 2027} \\
 \noalign{\global\arrayrulewidth=1.2pt}\hline
 \noalign{\global\arrayrulewidth=0.5pt}
-\weekno{2} & 4 -- 10 Jan & C & $\times$ $\div$ \dots{} \S{} \textdegree{} \pounds{} & \tickbox \\
+\weekno{2} & 4 -- 10 Jan & C & $\times$ $\div$ × ÷ … § ° £ – \textbf{\textit{Колбе}} & \tickbox \\
 \noalign{\global\arrayrulewidth=1.2pt}\hline
 \noalign{\global\arrayrulewidth=0.5pt}
 \end{longtable}

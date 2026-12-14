@@ -584,9 +584,10 @@ out. Rendering runs `tectonic` with a 60-second limit; the Docker image fills
 tectonic's cache at build time from `docker/tex-warmup.tex`, which must use
 everything the renderer does (a test checks).
 
-The PDF fonts cover Latin-1 (German, French, Scandinavian, …) and common
-punctuation. Other characters (Polish ł, Cyrillic, Greek, emoji) are
-missing from the PDF.
+The PDFs use FreeSans, a Unicode font with Helvetica's look: Latin
+(Polish ł too), Greek and Cyrillic names print. Emoji, scripts the font has
+no glyphs for (Chinese, Arabic, Thai, …) and right-to-left scripts are left
+out.
 
 ## The website
 

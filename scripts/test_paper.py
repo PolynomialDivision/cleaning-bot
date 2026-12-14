@@ -14,9 +14,9 @@ from PIL import Image, ImageDraw, ImageFilter, ImageEnhance
 import numpy as np
 import paper
 
-#: The TeX engine for rendering: pdflatex by default; set PAPER_ENGINE=tectonic
+#: The TeX engine for rendering: xelatex by default; set PAPER_ENGINE=tectonic
 #: to test what production uses (its package cache must be warm).
-ENGINE=os.environ.get('PAPER_ENGINE','pdflatex')
+ENGINE=os.environ.get('PAPER_ENGINE','xelatex')
 
 
 def document():
@@ -359,26 +359,28 @@ class PaperTests(unittest.TestCase):
         self.assertLessEqual(colours(Path('sheet.pdf').read_bytes()),
                              {(op,(v,)) for op in ('g','G') for v in (0.,1.)})
 
-    def test_tex_source_is_ascii_and_the_qr_is_drawn(self):
-        """Production compiles with Tectonic (XeTeX), tests with pdflatex. Raw
-        non-ASCII characters print differently in the two (a raw "·" became
-        "ů" and "–" vanished in Tectonic), and an embedded QR PNG came out as
-        bare outlines there. So: ASCII source, QR as vector squares."""
+    def test_names_print_in_any_script_and_the_qr_is_drawn(self):
+        """Names go into the TeX source as they are and print in the Unicode
+        font, Cyrillic too. An embedded QR PNG came out as bare outlines in
+        Tectonic: the QR is drawn as vector squares."""
+        doc=json.loads(json.dumps(self.doc))
+        doc['pages'][0]['rows'][0]['name']='Елизавета М'
         with tempfile.TemporaryDirectory() as tmp:
             cwd=os.getcwd();os.chdir(tmp)
             try:
-                paper.render(self.doc,engine=ENGINE)
+                paper.render(doc,engine=ENGINE)
                 tex=Path('sheet.tex').read_text()
+                words=subprocess.run(['pdftotext','sheet.pdf','-'],capture_output=True,text=True,check=True).stdout
             finally:
                 os.chdir(cwd)
-        bad=sorted({c for c in tex if ord(c)>127})
-        self.assertEqual(bad,[],'non-ASCII characters in the TeX source')
+        self.assertIn('Елизавета М',words)
+        self.assertIn('Zoë',words)
         self.assertNotIn('includegraphics',tex)
         self.assertNotIn('imported',tex)
-        self.assertIn(r'Zo{\"e}',tex)
-        self.assertIn(r'\textperiodcentered{}',tex)
-        self.assertIn('28 Dec -- 3 Jan',tex)
-        self.assertEqual(paper.tex_escape('Kim 🌸 Straße'),r'Kim Stra{\ss}e')
+        self.assertIn('28 Dec – 3 Jan',tex)
+        self.assertEqual(paper.tex_escape('Kim 🌸 Straße & Ελένη'),r'Kim Straße \& Ελένη')
+        # Right-to-left scripts would print reversed; control characters stop TeX.
+        self.assertEqual(paper.tex_escape('Bo \u05e9\u05e8\u05d4\x07 Ann'),'Bo Ann')
 
     def test_revision_mismatch(self):
         self.assertIn('error',paper.scan(encoded(self.blank),dict(self.doc,revision='000000000000')))
@@ -470,8 +472,7 @@ class TickSheetTests(unittest.TestCase):
         ImageDraw.Draw(im).line([(x-8,y),(x-2,y+7),(x+8,y-8)],fill=0,width=2)
         self.assertEqual(paper.scan(encoded(im),self.doc).get('marks'),[dict(row='t-2-2',skipped=False,day=None)])
 
-    def test_ascii_source_and_no_raster_images(self):
-        self.assertTrue(Path('sheet.tex').read_text().isascii())
+    def test_no_raster_images(self):
         self.assertLessEqual(colours(Path('sheet.pdf').read_bytes()),
                              {(op,(v,)) for op in ('g','G') for v in (0.,1.)})
         images=subprocess.run(['pdfimages','-list','sheet.pdf'],capture_output=True,text=True).stdout
@@ -536,7 +537,6 @@ class ViewTests(unittest.TestCase):
                 with self.assertRaises(ValueError):paper.fiducials(im)
                 self.assertEqual(paper.scan(encoded(im)),{})
                 self.assertEqual(paper.scan(encoded(im),doc),{})
-            self.assertTrue(Path('sheet.tex').read_text().isascii())
             self.assertLessEqual(colours(Path('sheet.pdf').read_bytes()),
                                  {(op,(v,)) for op in ('g','G') for v in (0.,1.)})
             out=Path(__file__).resolve().parent.parent/'artifacts';out.mkdir(exist_ok=True)
