@@ -720,6 +720,8 @@ async fn the_style_sheet_is_served() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "text/css");
+    assert_eq!(headers[header::CACHE_CONTROL], "max-age=3600");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     assert!(css.contains("var(--h-accent)"));
     let (_, page) = site.get("/", "alice").await;
     let kit = page.find("/_house/ui.css").unwrap();

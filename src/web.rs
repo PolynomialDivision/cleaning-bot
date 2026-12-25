@@ -374,19 +374,9 @@ fn asset_version() -> &'static str {
 }
 
 fn asset(kind: &'static str, body: &'static str) -> Response {
-    let mut r = (
-        [
-            (header::CONTENT_TYPE, kind),
-            (header::CACHE_CONTROL, "max-age=3600"),
-        ],
-        body,
-    )
-        .into_response();
-    r.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    r
+    let mut response = body.into_response();
+    site::asset_headers(response.headers_mut(), kind);
+    response
 }
 
 impl Web {
