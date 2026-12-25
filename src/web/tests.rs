@@ -275,6 +275,8 @@ async fn only_the_house_proxy_with_a_login_in_an_allowed_group_gets_in() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(headers[header::REFERRER_POLICY], "same-origin");
     assert_eq!(headers["x-robots-tag"], "noindex, nofollow");
     let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
     assert!(csp.starts_with("default-src 'none'") && !csp.contains("unsafe"));
@@ -729,26 +731,13 @@ async fn the_style_sheet_is_served() {
 }
 
 #[test]
-fn logins_become_house_accounts_and_the_house_bar_finds_home() {
+fn logins_become_house_accounts_and_the_proxy_secret_is_checked() {
     assert_eq!(
         matrix_id(" Alice ", "example.org").unwrap().as_str(),
         "@alice:example.org"
     );
     assert!(matrix_id("a b", "example.org").is_none());
     assert!(matrix_id("", "example.org").is_none());
-    assert_eq!(
-        home_link("https://putzplan.example.org", None, None),
-        Some(("https://example.org/".into(), "Example".into()))
-    );
-    assert_eq!(home_link("http://192.168.1.2:8080", None, None), None);
-    assert_eq!(
-        home_link(
-            "https://p.example.org",
-            Some("https://home.example.org/"),
-            Some("Haus")
-        ),
-        Some(("https://home.example.org/".into(), "Haus".into()))
-    );
     let mut headers = HeaderMap::new();
     headers.insert(PROXY_SECRET_HEADER, HeaderValue::from_static(SECRET));
     assert!(proxy_secret_ok(&headers, SECRET.as_bytes()));

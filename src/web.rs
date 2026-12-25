@@ -36,7 +36,7 @@ use mxbot_common::{
     config::AllowList,
     format::html_escape,
     matrix_sdk::ruma::{OwnedUserId, UserId},
-    web::{self as forward_auth, Access, ForwardAuth, ProxySecret, Refusal},
+    web::{self as forward_auth, site, Access, ForwardAuth, ProxySecret, Refusal},
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -165,7 +165,7 @@ impl Web {
             guests: settings.guests,
         };
         let auth = ForwardAuth::new(secret, access, &server_name)?;
-        let home = home_link(
+        let home = site::home_link(
             &settings.public_url,
             settings.home_url.as_deref(),
             settings.home_name.as_deref(),
@@ -296,41 +296,6 @@ fn visitor(headers: &HeaderMap, query: Option<&str>, web: &Web) -> Result<Visito
     }
 }
 
-// ── The house bar ───────────────────────────────────────────────────────────
-
-/// The house bar's link home: `home_url` (and `home_name`) when set, else the parent
-/// domain of `public_url` (`https://putzplan.example.org` → `https://example.org/`,
-/// "Example"). None without a parent domain (an IP address, "localhost:8080").
-pub fn home_link(
-    public_url: &str,
-    home_url: Option<&str>,
-    home_name: Option<&str>,
-) -> Option<(String, String)> {
-    let url = match home_url.map(str::trim).filter(|u| !u.is_empty()) {
-        Some(url) => url.to_owned(),
-        None => {
-            let (scheme, rest) = public_url.split_once("://")?;
-            let host = rest.split(['/', '?', '#', ':']).next()?;
-            let labels: Vec<&str> = host.split('.').collect();
-            if labels.len() < 3 || host.parse::<std::net::IpAddr>().is_ok() {
-                return None;
-            }
-            format!("{scheme}://{}/", labels[1..].join("."))
-        }
-    };
-    let name = match home_name.map(str::trim).filter(|n| !n.is_empty()) {
-        Some(name) => name.to_owned(),
-        None => {
-            let host = url.split_once("://")?.1.split(['/', ':']).next()?;
-            let first = host.split('.').next().unwrap_or(host);
-            let mut chars = first.chars();
-            let initial = chars.next()?;
-            initial.to_uppercase().chain(chars).collect()
-        }
-    };
-    Some((url, name))
-}
-
 // ── Page frame ──────────────────────────────────────────────────────────────
 
 /// Text for HTML content and quoted attribute values (`&`, `<`, `>`, `"` and `'` escaped,
@@ -398,19 +363,7 @@ const CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self'; form-ac
                    frame-ancestors 'none'; base-uri 'none'";
 
 fn secure(mut response: Response) -> Response {
-    let h = response.headers_mut();
-    for (name, value) in [
-        (header::CONTENT_SECURITY_POLICY, CSP),
-        (header::CACHE_CONTROL, "no-store"),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        (header::REFERRER_POLICY, "same-origin"),
-    ] {
-        h.insert(name, HeaderValue::from_static(value));
-    }
-    h.insert(
-        header::HeaderName::from_static("x-robots-tag"),
-        HeaderValue::from_static("noindex, nofollow"),
-    );
+    site::page_headers(response.headers_mut(), CSP);
     response
 }
 
