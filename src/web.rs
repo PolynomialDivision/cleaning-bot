@@ -34,7 +34,6 @@ use axum::{
 };
 use mxbot_common::{
     config::AllowList,
-    format::html_escape,
     matrix_sdk::ruma::{OwnedUserId, UserId},
     web::{self as forward_auth, site, Access, ForwardAuth, ProxySecret, Refusal},
 };
@@ -298,24 +297,9 @@ fn visitor(headers: &HeaderMap, query: Option<&str>, web: &Web) -> Result<Visito
 
 // ── Page frame ──────────────────────────────────────────────────────────────
 
-/// Text for HTML content and quoted attribute values (`&`, `<`, `>`, `"` and `'` escaped,
-/// mxbot_common::format::html_escape). Control characters other than a newline, which have
-/// no place in a page, become spaces.
-pub fn esc(text: &str) -> String {
-    if text.chars().any(is_stray_control) {
-        let cleaned: String = text
-            .chars()
-            .map(|c| if is_stray_control(c) { ' ' } else { c })
-            .collect();
-        html_escape(&cleaned)
-    } else {
-        html_escape(text)
-    }
-}
-
-fn is_stray_control(c: char) -> bool {
-    c.is_control() && c != '\n'
-}
+/// Text for HTML content and quoted attribute values (`&`, `<`, `>`, `"` and `'` escaped).
+/// Control characters other than a newline, which have no place in a page, become spaces.
+pub use mxbot_common::format::html_escape_page as esc;
 
 /// The language a page is in, and whether its links must carry it (`?lang=` chose another
 /// than the cookie or the browser would).
