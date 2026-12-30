@@ -1413,7 +1413,7 @@ dependencies = [
 [[package]]
 name = "house-calendar"
 version = "0.1.0"
-source = "git+https://github.com/PolynomialDivision/mxbot-common#cac80880f318728d111f637e9d31ae7b056c9fe0"
+source = "git+https://github.com/PolynomialDivision/mxbot-common#7a4ef56469c846ba5a425336d194544da7e0dba6"
 dependencies = [
  "anyhow",
  "calcard",
@@ -1428,7 +1428,7 @@ dependencies = [
 [[package]]
 name = "house-directory"
 version = "0.1.0"
-source = "git+https://github.com/PolynomialDivision/mxbot-common#cac80880f318728d111f637e9d31ae7b056c9fe0"
+source = "git+https://github.com/PolynomialDivision/mxbot-common#7a4ef56469c846ba5a425336d194544da7e0dba6"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2521,7 +2521,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "mxbot-common"
 version = "0.2.0"
-source = "git+https://github.com/PolynomialDivision/mxbot-common#cac80880f318728d111f637e9d31ae7b056c9fe0"
+source = "git+https://github.com/PolynomialDivision/mxbot-common#7a4ef56469c846ba5a425336d194544da7e0dba6"
 dependencies = [
  "anyhow",
  "bytemuck",
