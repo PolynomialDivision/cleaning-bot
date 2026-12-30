@@ -3265,6 +3265,18 @@ impl Bench {
         }
         sent
     }
+
+    /// Whether `user` is noted as greeted, at the latest in a few seconds: the bot notes it once
+    /// the server has answered, a moment after the welcome is among [`Self::sent_until`]'s.
+    async fn greeted_soon(&self, user: &str) -> bool {
+        for _ in 0..300 {
+            if self.state().await.greeted_users.contains(user) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
 }
 
 /// [`cleaning_bot`] whose pipeline's clock goes with tokio's (which [`pass`] moves on).
@@ -3400,7 +3412,7 @@ async fn a_welcome_while_the_server_cannot_say_whether_her_chat_is_private_comes
     let sent = b.sent_until("alice-chat m.room.encrypted", 1).await;
     assert_eq!(count(&sent, "alice-chat m.room.encrypted"), 1, "{sent:?}");
     assert_eq!(count(&sent, "house"), 0, "{sent:?}");
-    assert!(b.state().await.greeted_users.contains(ALICE));
+    assert!(b.greeted_soon(ALICE).await);
     b.opened_nothing().await;
 }
 
